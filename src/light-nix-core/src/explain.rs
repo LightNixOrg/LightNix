@@ -25,6 +25,9 @@ pub struct Context<'a> {
     pub read: &'a dyn Fn(&Path) -> Option<String>,
     /// nixpkgs attributes close to a missing one, for did-you-mean hints.
     pub similar_packages: &'a dyn Fn(&str) -> Vec<String>,
+    /// Whether the options are those of NixOS rather than of a project's
+    /// development shell.
+    pub nixos: bool,
 }
 
 /// A problem in lightnix.toml found by `nix/cli/check.nix`.
@@ -182,12 +185,19 @@ impl Explainer<'_> {
                     .map(|c| format!("{parent}{c}"))
                     .collect();
                 let diagnostic = Diagnostic::error(format!("the option `{shown}` does not exist"));
-                let diagnostic = if close.is_empty() {
+                let diagnostic = if !close.is_empty() {
+                    diagnostic.with_help(format!("did you mean {}?", backticked(&close)))
+                } else if self.cx.nixos {
                     diagnostic.with_help(format!("search the options at https://search.nixos.org/options?query={name}"))
                 } else {
-                    diagnostic.with_help(format!("did you mean {}?", backticked(&close)))
+                    let options: Vec<String> = siblings
+                        .iter()
+                        .filter(|s| !s.starts_with('_'))
+                        .map(|s| format!("{parent}{s}"))
+                        .collect();
+                    diagnostic.with_help(format!("the options here are {}", backticked(&options)))
                 };
-                (diagnostic, key, "not a NixOS option".to_owned())
+                (diagnostic, key, self.not_an_option())
             }
             Problem::Group { examples, .. } => {
                 let examples: Vec<String> = examples.iter().take(3).map(|e| format!("{shown}.{e}")).collect();
@@ -260,11 +270,20 @@ impl Explainer<'_> {
         diagnostic
     }
 
+    fn not_an_option(&self) -> String {
+        if self.cx.nixos {
+            "not a NixOS option".to_owned()
+        } else {
+            "not an option of the shell".to_owned()
+        }
+    }
+
     fn no_such_option(&mut self, option: &str, raw: &str) -> Diagnostic {
         let shown = show_option(option);
         let mut diagnostic = Diagnostic::error(format!("the option `{shown}` does not exist"));
+        let label = self.not_an_option();
         diagnostic = self.label_definitions(diagnostic, option, raw, |location| {
-            (location.key_or_value(), "not a NixOS option".to_owned())
+            (location.key_or_value(), label.clone())
         });
         let suggestions = raw
             .lines()
@@ -829,6 +848,7 @@ extraGroups = ["x"]
                 toml_text: TOML,
                 read: &read,
                 similar_packages: &similar,
+                nixos: true,
             },
         )
     }

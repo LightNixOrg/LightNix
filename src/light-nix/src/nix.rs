@@ -110,6 +110,15 @@ impl Nix {
         self.run(command)
     }
 
+    /// [`Nix::eval_expr`] with the experimental features of flakes, such as
+    /// `builtins.fetchTree`.
+    pub fn eval_flake_expr(&self, expr: &str) -> Result<Vec<u8>, NixError> {
+        let mut command = Command::new("nix-instantiate");
+        command.args(["--extra-experimental-features", "nix-command flakes"]);
+        command.args(["--eval", "--strict", "--json", "--expr", expr]);
+        self.run(command)
+    }
+
     fn run(&self, mut command: Command) -> Result<Vec<u8>, NixError> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         let output = command.output().map_err(NixError::spawn(&command))?;

@@ -7,7 +7,7 @@
 //! [`Nix::eval_batched`], so one broken module costs only its own submodule.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use light_nix_core::schema::raw::{Origin, RawDeferred, RawDocument, RawType};
 
@@ -17,6 +17,12 @@ const FILES: &[(&str, &str)] = &[
     ("schema/extract.nix", include_str!("../../../nix/schema/extract.nix")),
     ("schema/nixos.nix", include_str!("../../../nix/schema/nixos.nix")),
     ("nixos/options.nix", include_str!("../../../nix/nixos/options.nix")),
+    ("schema/project.nix", include_str!("../../../nix/schema/project.nix")),
+    ("project/eval.nix", include_str!("../../../nix/project/eval.nix")),
+    ("project/module.nix", include_str!("../../../nix/project/module.nix")),
+    ("project/options.nix", include_str!("../../../nix/project/options.nix")),
+    ("lib/decode.nix", include_str!("../../../nix/lib/decode.nix")),
+    ("lib/hints.toml", include_str!("../../../nix/lib/hints.toml")),
 ];
 
 #[derive(Debug, Clone)]
@@ -66,9 +72,19 @@ pub struct ExtractReport {
 
 impl Extractor {
     pub fn extract_nixos(&self) -> Result<Extraction, NixError> {
+        self.extract("schema/nixos.nix", self.configuration.as_deref())
+    }
+
+    /// The options of a project's development shell; `configuration` does
+    /// not apply.
+    pub fn extract_project(&self) -> Result<Extraction, NixError> {
+        self.extract("schema/project.nix", None)
+    }
+
+    fn extract(&self, entry: &str, configuration: Option<&Path>) -> Result<Extraction, NixError> {
         let dir = nix::materialize(FILES)?;
-        let mut entry = dir.path().join("schema/nixos.nix");
-        if let Some(configuration) = &self.configuration {
+        let mut entry = dir.path().join(entry);
+        if let Some(configuration) = configuration {
             // An entry with the configuration built in, since batched
             // evaluations pass only the batch.
             let wrapper = format!(

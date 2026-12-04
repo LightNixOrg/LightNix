@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use light_nix_core::flake_lock::{Fetch, Locked};
 use light_nix_core::lock::{Pin, github_tarball};
 use serde::Deserialize;
 
@@ -80,5 +81,27 @@ pub fn realise(nix: &Nix, pin: &Pin) -> Result<PathBuf, NixError> {
         nix_string(&pin.sha256)
     );
     let path: String = serde_json::from_slice(&nix.eval_expr(&expr)?)?;
+    Ok(PathBuf::from(path))
+}
+
+/// The store path of the nixpkgs a flake is locked to, fetching it if
+/// necessary. Tarballs are fetched with `builtins.fetchTarball`, which unpacks
+/// them to the store path the flake uses.
+pub fn realise_locked(nix: &Nix, locked: &Locked) -> Result<PathBuf, NixError> {
+    let path: String = match locked.fetch() {
+        Fetch::Path(path) => return Ok(PathBuf::from(path)),
+        Fetch::Tarball { url, nar_hash } => {
+            let expr = format!(
+                "builtins.fetchTarball {{ url = {}; sha256 = {}; }}",
+                nix_string(&url),
+                nix_string(&nar_hash)
+            );
+            serde_json::from_slice(&nix.eval_expr(&expr)?)?
+        }
+        Fetch::Tree(json) => {
+            let expr = format!("(builtins.fetchTree (builtins.fromJSON {})).outPath", nix_string(&json));
+            serde_json::from_slice(&nix.eval_flake_expr(&expr)?)?
+        }
+    };
     Ok(PathBuf::from(path))
 }

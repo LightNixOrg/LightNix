@@ -21,8 +21,10 @@
 {
   nixpkgs ? <nixpkgs>,
   system ? builtins.currentSystem,
-  # configuration.nix, for options declared by its imports
-  configuration,
+  # "nixos", or "project" for the development shell of a project
+  scope ? "nixos",
+  # configuration.nix, for options declared by its imports (NixOS)
+  configuration ? null,
   toml,
 }:
 let
@@ -37,13 +39,24 @@ let
   lib = import (nixpkgs + "/lib");
   # Without the check for undeclared definitions, which would throw the
   # first of the problems this file is about.
-  eval = import (nixpkgs + "/nixos/lib/eval-config.nix") {
-    inherit system;
-    modules = [
-      configuration
-      { _module.check = lib.mkForce false; }
-    ];
+  noCheck = {
+    _module.check = lib.mkForce false;
   };
+  eval =
+    if scope == "project" then
+      import ../project/eval.nix {
+        inherit nixpkgs system;
+        files = [ toml ];
+        modules = [ noCheck ];
+      }
+    else
+      import (nixpkgs + "/nixos/lib/eval-config.nix") {
+        inherit system;
+        modules = [
+          configuration
+          noCheck
+        ];
+      };
   inherit (eval) options;
 
   # Attribute existence does not depend on the configuration, and this keeps
@@ -262,16 +275,21 @@ let
     );
 
   # lightnix.packages: names must exist, recipes must apply.
-  table = recipeLib.table [
-    (readToml ../recipes/nixos/generated.toml)
-    (readToml ../recipes/nixos/curated.toml)
-    (settings.lightnix.recipes or { })
-  ];
+  # Recipes are NixOS settings; projects have none.
+  table =
+    if scope == "project" then
+      { }
+    else
+      recipeLib.table [
+        (readToml ../recipes/nixos/generated.toml)
+        (readToml ../recipes/nixos/curated.toml)
+        (settings.lightnix.recipes or { })
+      ];
   usable = lib.filterAttrs (_: recipeLib.available options) table;
   findUsable = recipeLib.find usable;
   primaryUser =
     let
-      r = tryEval eval.config.lightnix.primaryUser;
+      r = tryEval (eval.config.lightnix.primaryUser or null);
     in
     if r.success then r.value else "unknown";
 

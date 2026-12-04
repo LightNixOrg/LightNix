@@ -1,9 +1,18 @@
-//! A NixOS configuration directory managed by lnix (`/etc/nixos`):
+//! A directory managed by lnix: a NixOS configuration (`/etc/nixos`)
 //!
 //!   configuration.nix   hand-written; imports ./lightnix
 //!   lightnix.toml       settings, edited by people and by lnix
 //!   lnix.lock           pinned nixpkgs (not with flakes)
 //!   lightnix/           the Nix library, rewritten by lnix
+//!
+//! or a project with a development shell
+//!
+//!   lightnix.toml       packages and environment of the shell
+//!   lnix.lock           pinned nixpkgs (not with flakes)
+//!   shell.nix           for nix-shell and direnv; calls ./.lightnix
+//!   .lightnix/          the Nix library, rewritten by lnix
+//!
+//! With a flake.nix, nixpkgs is the `nixpkgs` input locked in flake.lock.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,6 +21,7 @@ use std::process::Command;
 use light_nix_core::config::{Config, ConfigError};
 use light_nix_core::diagnostic::{self, Diagnostic, Report};
 use light_nix_core::explain::{self, Problem, explain};
+use light_nix_core::flake_lock::{self, FlakeLockError, Locked};
 use light_nix_core::lock::{self, Lock, LockError};
 use light_nix_core::nix_imports::{self, ImportPatch};
 use light_nix_core::nix_log::Log;
@@ -23,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use crate::bundle;
 use crate::nix::{Arg, Nix, NixError, nix_path_expr, nix_string};
 use crate::nixpkgs;
-use crate::schema::Extractor;
+use crate::schema::{Extraction, Extractor};
 
 pub const CONFIG_FILE: &str = "lightnix.toml";
 pub const CONFIGURATION_NIX: &str = "configuration.nix";
@@ -41,8 +51,15 @@ pub enum SystemError {
     Diagnosed(Report),
     #[error("{}: {source}", path.display())]
     Lock { path: PathBuf, source: LockError },
-    #[error("{} is not set up for lnix; run `lnix init` first", .0.display())]
+    #[error("{}: {source}", path.display())]
+    FlakeLock { path: PathBuf, source: FlakeLockError },
+    #[error(
+        "{} is not set up for lnix; run `lnix init` first (`lnix init --project` for a development shell)",
+        .0.display()
+    )]
     NotInitialized(PathBuf),
+    #[error("{} is a NixOS configuration, not a project; `lnix init --project` sets up a development shell", .0.display())]
+    NotAProject(PathBuf),
     #[error(transparent)]
     Nix(#[from] NixError),
     #[error("`{command}` failed")]
@@ -104,9 +121,51 @@ pub struct SchemaWritten {
     pub without_configuration: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// A NixOS configuration.
+    Nixos,
+    /// The development shell of a project.
+    Project,
+}
+
+impl Scope {
+    /// The scope of a directory: projects have their library in `.lightnix`.
+    pub fn of(dir: &Path) -> Scope {
+        if dir.join(bundle::PROJECT_DIR_NAME).is_dir() {
+            Scope::Project
+        } else {
+            Scope::Nixos
+        }
+    }
+
+    /// The scope argument of `nix/cli/*.nix`.
+    fn name(self) -> &'static str {
+        match self {
+            Scope::Nixos => "nixos",
+            Scope::Project => "project",
+        }
+    }
+
+    pub fn bundle_dir_name(self) -> &'static str {
+        match self {
+            Scope::Nixos => bundle::DIR_NAME,
+            Scope::Project => bundle::PROJECT_DIR_NAME,
+        }
+    }
+
+    fn bundle_files(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Scope::Nixos => bundle::FILES,
+            Scope::Project => bundle::PROJECT_FILES,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct System {
     pub dir: PathBuf,
+    pub scope: Scope,
     /// nixpkgs to use instead of the pinned one.
     pub nixpkgs_override: Option<PathBuf>,
 }
@@ -164,9 +223,12 @@ pub struct RecipeInfo {
 }
 
 impl System {
+    /// The directory `dir`, of the scope its files say.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
         Self {
-            dir: dir.into(),
+            scope: Scope::of(&dir),
+            dir,
             nixpkgs_override: None,
         }
     }
@@ -184,11 +246,25 @@ impl System {
     }
 
     pub fn bundle_dir(&self) -> PathBuf {
-        self.dir.join(bundle::DIR_NAME)
+        self.dir.join(self.scope.bundle_dir_name())
+    }
+
+    /// The project's shell.nix.
+    pub fn shell_nix_path(&self) -> PathBuf {
+        self.dir.join("shell.nix")
     }
 
     pub fn is_flake(&self) -> bool {
         self.dir.join("flake.nix").is_file()
+    }
+
+    pub fn flake_lock_path(&self) -> PathBuf {
+        self.dir.join(flake_lock::FILE_NAME)
+    }
+
+    /// The `#:schema` directive's path of the schema.
+    pub fn schema_reference(&self) -> String {
+        bundle::schema_reference(self.scope.bundle_dir_name())
     }
 
     pub fn is_initialized(&self) -> bool {
@@ -227,11 +303,29 @@ impl System {
             .map_err(|source| SystemError::Lock { path, source })
     }
 
-    /// The nixpkgs to evaluate with: the override, the pinned revision
-    /// (fetched if needed), or `None` for `<nixpkgs>`.
+    /// The `nixpkgs` input of the flake, or `None` when it is not locked yet.
+    pub fn read_flake_lock(&self) -> Result<Option<Locked>, SystemError> {
+        let path = self.flake_lock_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        flake_lock::nixpkgs(&read(&path)?)
+            .map(Some)
+            .map_err(|source| SystemError::FlakeLock { path, source })
+    }
+
+    /// The nixpkgs to evaluate with: the override, the revision pinned in
+    /// flake.lock or lnix.lock (fetched if needed), or `None` for
+    /// `<nixpkgs>`.
     pub fn nixpkgs(&self) -> Result<Option<PathBuf>, SystemError> {
         if let Some(path) = &self.nixpkgs_override {
             return Ok(Some(path.clone()));
+        }
+        if self.is_flake() {
+            return match self.read_flake_lock()? {
+                Some(locked) => Ok(Some(nixpkgs::realise_locked(&Nix::new(None, None), &locked)?)),
+                None => Ok(None),
+            };
         }
         match self.read_lock()? {
             Some(lock) => Ok(Some(nixpkgs::realise(&Nix::new(None, None), &lock.nixpkgs)?)),
@@ -249,24 +343,15 @@ impl System {
     /// cannot be included the schema allows undeclared keys.
     pub fn write_schema(&self) -> Result<SchemaWritten, SystemError> {
         self.ensure_initialized()?;
-        let configuration = self.configuration_path();
-        let import = format!("./{}", bundle::DIR_NAME);
-        let imports_library = nix_imports::add_import(&read(&configuration)?, &import) == ImportPatch::Present;
-        let mut extractor = Extractor {
-            nixpkgs: self.nixpkgs()?,
-            configuration: imports_library.then_some(configuration),
-            ..Extractor::default()
-        };
-        let mut without_configuration =
-            (!imports_library).then(|| format!("configuration.nix does not import {import}"));
-        let extraction = match extractor.extract_nixos() {
-            Ok(extraction) => extraction,
-            Err(error) if extractor.configuration.is_some() => {
-                without_configuration = Some(format!("evaluating configuration.nix failed: {error}"));
-                extractor.configuration = None;
-                extractor.extract_nixos()?
+        let (extraction, without_configuration) = match self.scope {
+            Scope::Nixos => self.extract_nixos()?,
+            Scope::Project => {
+                let extractor = Extractor {
+                    nixpkgs: self.nixpkgs()?,
+                    ..Extractor::default()
+                };
+                (extractor.extract_project()?, None)
             }
-            Err(error) => return Err(error.into()),
         };
 
         let options = JsonSchemaOptions {
@@ -275,11 +360,14 @@ impl System {
         };
         let mut json = json_schema::generate(&Schema::from_raw(&extraction.document), &options);
         if let serde_json::Value::Object(map) = &mut json {
+            let after = match self.scope {
+                Scope::Nixos => ", e.g. after adding modules to configuration.nix",
+                Scope::Project => "",
+            };
             map.insert(
                 "$comment".into(),
                 format!(
-                    "Written by lnix {}; `lnix schema write` writes it again, e.g. after adding modules \
-                     to configuration.nix.",
+                    "Written by lnix {}; `lnix schema write` writes it again{after}.",
                     env!("CARGO_PKG_VERSION")
                 )
                 .into(),
@@ -299,10 +387,35 @@ impl System {
         })
     }
 
+    /// The NixOS options of the pinned nixpkgs and, if it can be had, of
+    /// configuration.nix's imports, with the reason when they are missing.
+    fn extract_nixos(&self) -> Result<(Extraction, Option<String>), SystemError> {
+        let configuration = self.configuration_path();
+        let import = format!("./{}", bundle::DIR_NAME);
+        let imports_library = nix_imports::add_import(&read(&configuration)?, &import) == ImportPatch::Present;
+        let mut extractor = Extractor {
+            nixpkgs: self.nixpkgs()?,
+            configuration: imports_library.then_some(configuration),
+            ..Extractor::default()
+        };
+        let mut without_configuration =
+            (!imports_library).then(|| format!("configuration.nix does not import {import}"));
+        let extraction = match extractor.extract_nixos() {
+            Ok(extraction) => extraction,
+            Err(error) if extractor.configuration.is_some() => {
+                without_configuration = Some(format!("evaluating configuration.nix failed: {error}"));
+                extractor.configuration = None;
+                extractor.extract_nixos()?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok((extraction, without_configuration))
+    }
+
     /// Writes the Nix library, returning the files that changed.
     pub fn write_bundle(&self) -> Result<Vec<&'static str>, SystemError> {
         let dir = self.bundle_dir();
-        bundle::write(&dir).map_err(|e| SystemError::io(&dir, e))
+        bundle::write(&dir, self.scope.bundle_files()).map_err(|e| SystemError::io(&dir, e))
     }
 
     /// What lnix knows about packages. Without `lnix init`, with the
@@ -313,7 +426,7 @@ impl System {
         let (bundle, config) = if self.is_initialized() {
             (self.bundle_dir(), self.config_path())
         } else {
-            scratch = crate::nix::materialize(bundle::FILES).map_err(NixError::from)?;
+            scratch = crate::nix::materialize(self.scope.bundle_files()).map_err(NixError::from)?;
             let config = scratch.path().join(CONFIG_FILE);
             std::fs::write(&config, "").map_err(NixError::from)?;
             (scratch.path().to_owned(), config)
@@ -322,7 +435,11 @@ impl System {
         let names = serde_json::to_string(names).expect("strings serialize");
         let output = nix.eval_with(
             &entry,
-            &[("toml", Arg::Path(&config)), ("names", Arg::Str(&names))],
+            &[
+                ("scope", Arg::Str(self.scope.name())),
+                ("toml", Arg::Path(&config)),
+                ("names", Arg::Str(&names)),
+            ],
         )?;
         Ok(serde_json::from_slice(&output).map_err(NixError::from)?)
     }
@@ -338,7 +455,12 @@ impl System {
         // Syntax errors are found here, with their position, rather than by
         // `builtins.fromTOML`.
         let (text, _) = self.read_config()?;
-        let mut command = if self.is_flake() {
+        let mut command = if self.scope == Scope::Project {
+            let mut command = Command::new("nix-instantiate");
+            let shell = self.shell_expr(nixpkgs);
+            command.args(["--eval", "--expr", &format!("({shell}).drvPath")]);
+            command
+        } else if self.is_flake() {
             let mut command = Command::new("nix");
             command
                 .args(["--extra-experimental-features", "nix-command flakes", "eval", "--raw"])
@@ -381,21 +503,48 @@ impl System {
         Err(SystemError::Diagnosed(report))
     }
 
-    /// Every problem in lightnix.toml that `nix/cli/check.nix` finds.
-    /// Flakes are left out: their nixpkgs is not known here.
+    /// Every problem in lightnix.toml that `nix/cli/check.nix` finds. With
+    /// flakes, configuration.nix is evaluated without the flake's arguments
+    /// (such as `inputs`), which may keep this from finding anything.
     pub fn check(&self, nixpkgs: Option<&Path>) -> Result<Vec<Problem>, SystemError> {
-        if self.is_flake() {
-            return Ok(Vec::new());
-        }
         let nix = Nix::new(nixpkgs.map(Path::to_owned), None);
-        let output = nix.eval_with(
-            &self.bundle_dir().join("cli/check.nix"),
-            &[
-                ("configuration", Arg::Path(&self.configuration_path())),
-                ("toml", Arg::Path(&self.config_path())),
-            ],
-        )?;
+        let (configuration, toml) = (self.configuration_path(), self.config_path());
+        let mut args = vec![("scope", Arg::Str(self.scope.name())), ("toml", Arg::Path(&toml))];
+        if self.scope == Scope::Nixos {
+            args.push(("configuration", Arg::Path(&configuration)));
+        }
+        let output = nix.eval_with(&self.bundle_dir().join("cli/check.nix"), &args)?;
         Ok(serde_json::from_slice(&output).map_err(NixError::from)?)
+    }
+
+    /// A Nix expression for the project's development shell.
+    fn shell_expr(&self, nixpkgs: Option<&Path>) -> String {
+        let path = |path: &Path| format!("({})", nix_path_expr(&absolute(path)));
+        let nixpkgs = nixpkgs.map_or_else(|| "null".to_owned(), path);
+        format!(
+            "import {} {{ toml = {}; nixpkgs = {nixpkgs}; }}",
+            path(&self.bundle_dir()),
+            path(&self.config_path()),
+        )
+    }
+
+    /// The command that enters the project's development shell, running
+    /// `command` (a shell command line) in it if given.
+    pub fn shell(&self, pure: bool, command: Option<&str>) -> Result<Command, SystemError> {
+        if self.scope != Scope::Project {
+            return Err(SystemError::NotAProject(self.dir.clone()));
+        }
+        self.ensure_initialized()?;
+        let nixpkgs = self.nixpkgs()?;
+        let mut shell = Command::new("nix-shell");
+        shell.arg("--expr").arg(self.shell_expr(nixpkgs.as_deref()));
+        if pure {
+            shell.arg("--pure");
+        }
+        if let Some(command) = command {
+            shell.args(["--run", command]);
+        }
+        Ok(shell)
     }
 
     fn explain(&self, log: &Log, problems: &[Problem], text: &str) -> Report {
@@ -419,6 +568,7 @@ impl System {
                 toml_text: text,
                 read: &read,
                 similar_packages: &similar_packages,
+                nixos: self.scope == Scope::Nixos,
             },
         )
     }
@@ -439,19 +589,37 @@ impl System {
     /// Evaluates the configuration, then builds it with nixos-rebuild unless
     /// `action` is [`Action::Check`]. nixos-rebuild's output goes straight to
     /// the terminal.
+    ///
+    /// A project's shell is not activated: every action but
+    /// [`Action::Check`] builds (or downloads) its packages, so that they
+    /// are there when the shell is entered.
     pub fn rebuild(&self, action: Action) -> Result<Evaluation, SystemError> {
         let nixpkgs = self.nixpkgs()?;
         let evaluation = self.evaluate_with(nixpkgs.as_deref())?;
         if action == Action::Check {
             return Ok(evaluation);
         }
-        let mut command = Command::new("nixos-rebuild");
-        command.arg(action.nixos_rebuild_arg());
-        if self.is_flake() {
-            command.arg("--flake").arg(absolute(&self.dir));
-        } else {
-            command.args(self.nix_path_args(nixpkgs.as_deref()));
-        }
+        let mut command = match self.scope {
+            Scope::Project => {
+                let mut command = Command::new("nix-build");
+                let shell = self.shell_expr(nixpkgs.as_deref());
+                command.args(["--no-out-link", "--expr", &format!("({shell}).inputDerivation")]);
+                if action == Action::DryBuild {
+                    command.arg("--dry-run");
+                }
+                command
+            }
+            Scope::Nixos => {
+                let mut command = Command::new("nixos-rebuild");
+                command.arg(action.nixos_rebuild_arg());
+                if self.is_flake() {
+                    command.arg("--flake").arg(absolute(&self.dir));
+                } else {
+                    command.args(self.nix_path_args(nixpkgs.as_deref()));
+                }
+                command
+            }
+        };
         // stdout stays free for machine-readable output of the caller.
         command.stdout(std::process::Stdio::from(io::stderr()));
         let shown = shell_words(&command);
@@ -565,7 +733,31 @@ pub fn write_atomic(path: &Path, contents: &str) -> Result<(), SystemError> {
     })
 }
 
-/// The initial `lightnix.toml`.
+/// The initial `lightnix.toml` of a project.
+pub fn initial_project_config() -> String {
+    format!(
+        "\
+#:schema {schema}
+# The development shell of this project, entered with `lnix shell`,
+# `nix-shell` or direnv (`use nix` in .envrc). `lnix install`, `lnix remove`
+# and `lnix set` edit this file and keep your comments.
+
+# Bash commands run when entering the shell.
+# shellHook = \"echo Welcome\"
+
+[lightnix]
+# Installed with `lnix install <name>`; `lnix search <words>` finds them.
+packages = []
+
+# Environment variables of the shell.
+[env]
+# RUST_LOG = \"debug\"
+",
+        schema = bundle::schema_reference(bundle::PROJECT_DIR_NAME),
+    )
+}
+
+/// The initial `lightnix.toml` of a NixOS configuration.
 pub fn initial_config(primary_user: Option<&str>) -> String {
     let user = match primary_user {
         Some(user) => format!("primaryUser = {}\n", toml_edit::Value::from(user)),
@@ -587,6 +779,6 @@ pub fn initial_config(primary_user: Option<&str>) -> String {
 packages = []
 # The main user; recipes add them to groups such as `docker`.
 {user}",
-        schema = bundle::schema_reference(),
+        schema = bundle::schema_reference(bundle::DIR_NAME),
     )
 }

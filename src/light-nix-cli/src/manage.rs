@@ -1,18 +1,20 @@
-//! Commands that manage a NixOS configuration: init, install, remove, set,
-//! unset, rebuild and update.
+//! Commands that manage a NixOS configuration or the development shell of a
+//! project: init, install, remove, set, unset, rebuild, update and shell.
 
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context as _, bail};
 use clap::{Args, ValueEnum};
 use light_nix::nix::Nix;
 use light_nix::nixpkgs;
 use light_nix::system::{
-    self, Action, ApplyError, Evaluation, PackageInfo, PackageStatus, RecipeInfo, System, SystemError,
+    self, Action, ApplyError, Evaluation, PackageInfo, PackageStatus, RecipeInfo, Scope, System, SystemError,
 };
 use light_nix_core::config::{self, Config, LIGHTNIX};
 use light_nix_core::diagnostic::{Diagnostic, Report};
+use light_nix_core::flake_lock::{self, Locked};
 use light_nix_core::lock::Lock;
 use light_nix_core::nix_imports::{self, ImportPatch};
 use light_nix_core::search::{self, Package};
@@ -20,22 +22,59 @@ use light_nix_core::suggest;
 
 use crate::render::{self, Afterword};
 
+const NIXOS_DIR: &str = "/etc/nixos";
+
 #[derive(Args)]
 pub struct Target {
-    /// NixOS configuration directory
-    #[arg(long, env = "LNIX_DIR", default_value = "/etc/nixos")]
-    dir: PathBuf,
-    /// Evaluate with this nixpkgs instead of the one pinned in lnix.lock
+    /// The directory of lightnix.toml: a NixOS configuration or a project.
+    /// Default: the nearest one above the working directory (unless run
+    /// with sudo), else /etc/nixos
+    #[arg(long, env = "LNIX_DIR")]
+    dir: Option<PathBuf>,
+    /// The NixOS configuration in /etc/nixos, even inside a project
+    #[arg(long)]
+    system: bool,
+    /// Evaluate with this nixpkgs instead of the one pinned in lnix.lock or
+    /// flake.lock
     #[arg(long)]
     nixpkgs: Option<PathBuf>,
 }
 
 impl Target {
     pub(crate) fn system(&self) -> System {
-        System {
-            dir: self.dir.clone(),
-            nixpkgs_override: self.nixpkgs.clone(),
+        let mut system = System::new(self.dir());
+        system.nixpkgs_override = self.nixpkgs.clone();
+        system
+    }
+
+    /// Projects are worked on as their owner; with sudo, lnix is about the
+    /// system.
+    fn dir(&self) -> PathBuf {
+        if let Some(dir) = &self.dir {
+            return dir.clone();
         }
+        if !self.system
+            && sudo_user().is_none()
+            && let Some(dir) = std::env::current_dir().ok().as_deref().and_then(nearest_config)
+        {
+            return dir;
+        }
+        PathBuf::from(NIXOS_DIR)
+    }
+}
+
+/// The nearest directory with a lightnix.toml, from `dir` up.
+fn nearest_config(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .find(|d| d.join(system::CONFIG_FILE).is_file())
+        .map(Path::to_owned)
+}
+
+/// Says which project a command works on, since it is found from the
+/// working directory.
+fn announce_project(system: &System) {
+    if system.scope == Scope::Project {
+        say!("Project {}", system.dir.display());
     }
 }
 
@@ -86,6 +125,7 @@ impl From<ActionArg> for Action {
 
 pub struct InitArgs {
     pub target: Target,
+    pub project: bool,
     pub channel: Option<String>,
     pub rev: Option<String>,
     pub user: Option<String>,
@@ -93,7 +133,14 @@ pub struct InitArgs {
 }
 
 pub fn init(args: InitArgs) -> anyhow::Result<()> {
-    let system = args.target.system();
+    if args.project {
+        return init_project(args);
+    }
+    let mut system = System::new(args.target.dir.clone().unwrap_or_else(|| PathBuf::from(NIXOS_DIR)));
+    system.nixpkgs_override = args.target.nixpkgs.clone();
+    if system.scope == Scope::Project {
+        bail!("{} is a project; `lnix init --project` sets it up again", system.dir.display());
+    }
     let configuration = system.configuration_path();
     if !configuration.is_file() {
         bail!(
@@ -103,7 +150,7 @@ pub fn init(args: InitArgs) -> anyhow::Result<()> {
     }
     let config_exists = system.config_path().is_file();
     let directive = if config_exists {
-        config::add_schema_directive(&system::read(&system.config_path())?, &light_nix::bundle::schema_reference())
+        config::add_schema_directive(&system::read(&system.config_path())?, &system.schema_reference())
     } else {
         None
     };
@@ -123,7 +170,7 @@ pub fn init(args: InitArgs) -> anyhow::Result<()> {
     say!("  lightnix/           write the LightNix Nix library, and the option schema");
     say!("                      editors (taplo, tombi) use to check lightnix.toml");
     if system.is_flake() {
-        say!("  lnix.lock           not used: nixpkgs is pinned by flake.lock");
+        say!("  lnix.lock           not used: {}", flake_nixpkgs(&system)?);
     } else if lock_exists {
         say!("  lnix.lock           keep the pinned nixpkgs");
     } else {
@@ -142,7 +189,7 @@ pub fn init(args: InitArgs) -> anyhow::Result<()> {
     let lock = if system.is_flake() || lock_exists {
         None
     } else {
-        Some(Lock::new(pin_nixpkgs(&args.target, args.rev, args.channel)?))
+        Some(Lock::new(pin_nixpkgs(args.target.nixpkgs.as_deref(), args.rev, args.channel)?))
     };
 
     if !config_exists {
@@ -171,8 +218,108 @@ pub fn init(args: InitArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `lnix init --project`: a development shell in the working directory.
+fn init_project(args: InitArgs) -> anyhow::Result<()> {
+    let dir = match args.target.dir.clone() {
+        Some(dir) => dir,
+        None => std::env::current_dir()?,
+    };
+    if !dir.is_dir() {
+        bail!("{} is not a directory", dir.display());
+    }
+    if System::new(&dir).configuration_path().is_file() {
+        bail!("{} is a NixOS configuration; `lnix init` sets it up", dir.display());
+    }
+    let system = System {
+        dir,
+        scope: Scope::Project,
+        nixpkgs_override: args.target.nixpkgs.clone(),
+    };
+    let config_exists = system.config_path().is_file();
+    let directive = if config_exists {
+        config::add_schema_directive(&system::read(&system.config_path())?, &system.schema_reference())
+    } else {
+        None
+    };
+    let lock_exists = system.lock_path().is_file();
+    let shell_nix_exists = system.shell_nix_path().exists();
+
+    say!("lnix will set up a development shell in {}:", system.dir.display());
+    if directive.is_some() {
+        say!("  lightnix.toml   keep the existing file; add a #:schema line for editors");
+    } else if config_exists {
+        say!("  lightnix.toml   keep the existing file");
+    } else {
+        say!("  lightnix.toml   create it for the packages and variables of the shell");
+    }
+    say!("  .lightnix/      write the LightNix Nix library, and the option schema");
+    say!("                  editors (taplo, tombi) use to check lightnix.toml");
+    if system.is_flake() {
+        say!("  lnix.lock       not used: {}", flake_nixpkgs(&system)?);
+    } else if lock_exists {
+        say!("  lnix.lock       keep the pinned nixpkgs");
+    } else {
+        say!("  lnix.lock       pin nixpkgs (downloads it once)");
+    }
+    if shell_nix_exists {
+        say!("  shell.nix       keep yours; `lnix shell` does not need it");
+    } else {
+        say!("  shell.nix       create it for nix-shell and direnv");
+    }
+    if !confirm(args.yes)? {
+        return Ok(());
+    }
+
+    let lock = if system.is_flake() || lock_exists {
+        None
+    } else {
+        Some(Lock::new(pin_nixpkgs(args.target.nixpkgs.as_deref(), args.rev, args.channel)?))
+    };
+    if !config_exists {
+        system::write_atomic(&system.config_path(), &system::initial_project_config())?;
+    } else if let Some(text) = &directive {
+        system::write_atomic(&system.config_path(), text)?;
+    }
+    system.write_bundle()?;
+    if let Some(lock) = &lock {
+        system::write_atomic(&system.lock_path(), &lock.to_toml())?;
+    }
+    if !shell_nix_exists {
+        system::write_atomic(&system.shell_nix_path(), light_nix::bundle::SHELL_NIX)?;
+    }
+    write_schema(&system);
+
+    say!("\nDone. Next:");
+    say!("  - `lnix install <package>` to add packages (`lnix search <words>` finds them)");
+    say!("  - `lnix shell` to enter the shell, `lnix shell -- <command>` to run a command in it");
+    say!("  - with direnv, an .envrc of `use nix` and `watch_file lightnix.toml`");
+    if system.is_flake() {
+        say!("  - `devShells.<system>.default = import ./shell.nix {{ inherit pkgs; }};` in flake.nix");
+        say!("  - `git add lightnix.toml shell.nix .lightnix` (flakes only see tracked files)");
+    } else {
+        say!("  - commit lightnix.toml, shell.nix, .lightnix/ and lnix.lock with the project");
+    }
+    Ok(())
+}
+
+/// What a flake's nixpkgs is locked to, for `init`.
+fn flake_nixpkgs(system: &System) -> anyhow::Result<String> {
+    Ok(match system.read_flake_lock()? {
+        Some(locked) => format!("nixpkgs is the flake's input, locked in flake.lock ({})", describe(&locked)),
+        None => "nixpkgs is the flake's input (flake.lock does not exist yet)".to_owned(),
+    })
+}
+
+/// `nixos-unstable 0123456789ab`
+fn describe(locked: &Locked) -> String {
+    match &locked.reference {
+        Some(reference) => format!("{reference} {}", locked.short()),
+        None => locked.short(),
+    }
+}
+
 fn pin_nixpkgs(
-    target: &Target,
+    nixpkgs: Option<&Path>,
     rev: Option<String>,
     channel: Option<String>,
 ) -> anyhow::Result<light_nix_core::lock::Pin> {
@@ -183,7 +330,7 @@ fn pin_nixpkgs(
         (None, None) => {
             // The nixpkgs the system is built with today, so that switching
             // to LightNix changes nothing else.
-            let installed = nixpkgs::installed(&nix, target.nixpkgs.as_deref())
+            let installed = nixpkgs::installed(&nix, nixpkgs)
                 .context("finding the installed nixpkgs (is <nixpkgs> set? pass --channel)")?;
             let channel = installed.channel();
             match installed.rev {
@@ -203,6 +350,7 @@ fn pin_nixpkgs(
 pub fn install(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: bool) -> anyhow::Result<()> {
     let system = target.system();
     let (_, mut config) = system.read_config()?;
+    announce_project(&system);
     let listed = config.packages()?;
     let mut names = Vec::new();
     for name in packages.iter().map(|p| p.strip_prefix("pkgs.").unwrap_or(p)) {
@@ -277,12 +425,16 @@ pub fn install(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: boo
             say!("  {option}");
         }
     }
+    if system.scope == Scope::Project {
+        say!("Shells entered from now on have them (`lnix shell`)");
+    }
     Ok(())
 }
 
 pub fn remove(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: bool) -> anyhow::Result<()> {
     let system = target.system();
     let (_, mut config) = system.read_config()?;
+    announce_project(&system);
     let listed = config.packages()?;
     let names: Vec<&str> = packages.iter().map(|p| p.strip_prefix("pkgs.").unwrap_or(p)).collect();
     let missing: Vec<&str> = names
@@ -322,6 +474,7 @@ pub fn remove(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: bool
 pub fn set(target: Target, option: &str, value: &str, rebuild: Rebuild) -> anyhow::Result<()> {
     let system = target.system();
     let (_, mut config) = system.read_config()?;
+    announce_project(&system);
     let path = config::parse_path(option)?;
     let path: Vec<&str> = path.iter().map(String::as_str).collect();
     let value = config::parse_value(value);
@@ -333,6 +486,7 @@ pub fn set(target: Target, option: &str, value: &str, rebuild: Rebuild) -> anyho
 pub fn unset(target: Target, option: &str, rebuild: Rebuild) -> anyhow::Result<()> {
     let system = target.system();
     let (_, mut config) = system.read_config()?;
+    announce_project(&system);
     let path = config::parse_path(option)?;
     let path: Vec<&str> = path.iter().map(String::as_str).collect();
     if !config.unset(&path) {
@@ -346,35 +500,44 @@ pub fn rebuild(target: Target, action: ActionArg) -> anyhow::Result<()> {
     if !system.is_initialized() {
         return Err(SystemError::NotInitialized(system.dir).into());
     }
+    announce_project(&system);
     refresh_bundle(&system)?;
     let action = action.into();
-    announce(action);
+    announce(&system, action);
     let evaluation = system.rebuild(action)?;
-    finish(&evaluation, action);
+    finish(&system, &evaluation, action);
     Ok(())
 }
 
-fn announce(action: Action) {
+fn announce(system: &System, action: Action) {
     say!("Evaluating the configuration...");
-    if action != Action::Check {
-        say!("Building it with nixos-rebuild:");
+    match (action, system.scope) {
+        (Action::Check, _) => {}
+        (_, Scope::Nixos) => say!("Building it with nixos-rebuild:"),
+        (_, Scope::Project) => say!("Building the packages of the shell:"),
     }
 }
 
 /// nixos-rebuild shows the warnings itself; `check` only evaluates.
-fn finish(evaluation: &Evaluation, action: Action) {
-    if action == Action::Check {
+fn finish(system: &System, evaluation: &Evaluation, action: Action) {
+    if action == Action::Check || system.scope == Scope::Project {
         render::report(&evaluation.warnings);
+    }
+    if action == Action::Check {
         say!("The configuration is valid: {}", evaluation.drv_path);
     }
 }
 
 pub fn update(target: Target, channel: Option<String>, rebuild: Rebuild, yes: bool) -> anyhow::Result<()> {
     let system = target.system();
-    let Some(lock) = system.read_lock()? else {
-        if system.is_flake() {
-            bail!("this configuration is a flake; update it with `nix flake update`");
+    announce_project(&system);
+    if system.is_flake() {
+        if channel.is_some() {
+            bail!("a flake follows the branch its `nixpkgs` input names; change the input's URL in flake.nix");
         }
+        return update_flake(&system, &rebuild, yes);
+    }
+    let Some(lock) = system.read_lock()? else {
         return Err(SystemError::NotInitialized(system.dir).into());
     };
     let Some(channel) = channel.or_else(|| lock.nixpkgs.channel.clone()) else {
@@ -397,11 +560,97 @@ pub fn update(target: Target, channel: Option<String>, rebuild: Rebuild, yes: bo
     Ok(())
 }
 
+/// `lnix update` of a flake: its `nixpkgs` input, with `nix flake update`.
+/// flake.lock is put back until the update is confirmed and built, so that a
+/// failed build leaves it as it was.
+fn update_flake(system: &System, rebuild: &Rebuild, yes: bool) -> anyhow::Result<()> {
+    let path = system.flake_lock_path();
+    let original = std::fs::read_to_string(&path).ok();
+    let before = system.read_flake_lock()?;
+
+    say!("Updating the `{}` input of the flake...", flake_lock::NIXPKGS);
+    let mut command = Command::new("nix");
+    command
+        .args(["--extra-experimental-features", "nix-command flakes", "flake", "update"])
+        .arg(flake_lock::NIXPKGS)
+        .arg("--flake")
+        .arg(std::path::absolute(&system.dir)?);
+    command.stdout(std::process::Stdio::from(std::io::stderr()));
+    let status = command.status().with_context(|| "failed to run nix")?;
+    let updated = std::fs::read_to_string(&path).ok();
+    let restored = match &original {
+        Some(text) => system::write_atomic(&path, text).is_ok(),
+        None => std::fs::remove_file(&path).is_ok(),
+    };
+    if !restored {
+        bail!("{} could not be put back as it was; it holds the update now", path.display());
+    }
+    if !status.success() {
+        bail!("`nix flake update {}` failed", flake_lock::NIXPKGS);
+    }
+    let Some(updated) = updated else {
+        bail!("`nix flake update` did not write {}", path.display());
+    };
+    let after = flake_lock::nixpkgs(&updated).with_context(|| format!("reading the updated {}", path.display()))?;
+    if before.as_ref().is_some_and(|b| b.same_contents(&after)) {
+        say!("nixpkgs is up to date ({})", describe(&after));
+        return Ok(());
+    }
+    let from = before.as_ref().map_or_else(|| "unlocked".to_owned(), describe);
+    say!("nixpkgs: {from} -> {}", describe(&after));
+    if !confirm(yes)? {
+        return Ok(());
+    }
+    refresh_bundle(system)?;
+    apply_files(system, &[(path, updated)], rebuild, "flake.lock")?;
+    write_schema(system);
+    Ok(())
+}
+
+/// `lnix shell`: the project's development shell, or `command` run in it.
+pub fn shell(target: Target, pure: bool, command: Vec<String>) -> anyhow::Result<()> {
+    let system = target.system();
+    if system.scope != Scope::Project && target.dir.is_none() && !target.system {
+        let cwd = std::env::current_dir()?;
+        bail!(
+            "no project in {} or above it; `lnix init --project` sets one up",
+            cwd.display()
+        );
+    }
+    if system.scope == Scope::Project && system.is_initialized() {
+        refresh_bundle(&system)?;
+        // Problems in lightnix.toml come as diagnostics rather than as
+        // nix-shell's trace.
+        let evaluation = system.evaluate()?;
+        render::report(&evaluation.warnings);
+    }
+    let line = (!command.is_empty()).then(|| shell_line(&command));
+    let mut shell = system.shell(pure, line.as_deref())?;
+    let status = shell.status().with_context(|| "failed to run nix-shell")?;
+    if !status.success() {
+        // The shell's own exit status, as if it had been run directly.
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
+/// A command line for `sh` that runs `words` as they are.
+fn shell_line(words: &[String]) -> String {
+    let quote = |word: &String| {
+        if !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=:+@,%".contains(c)) {
+            word.clone()
+        } else {
+            format!("'{}'", word.replace('\'', "'\\''"))
+        }
+    };
+    words.iter().map(quote).collect::<Vec<_>>().join(" ")
+}
+
 /// `lnix schema write`
 pub fn schema(target: Target) -> anyhow::Result<()> {
     let system = target.system();
     let config = system.config_path();
-    if let Some(text) = config::add_schema_directive(&system::read(&config)?, &light_nix::bundle::schema_reference()) {
+    if let Some(text) = config::add_schema_directive(&system::read(&config)?, &system.schema_reference()) {
         system::write_atomic(&config, &text)?;
         say!("Added a #:schema line to lightnix.toml");
     }
@@ -450,12 +699,12 @@ fn apply(system: &System, config: &Config, rebuild: &Rebuild) -> anyhow::Result<
 fn apply_files(system: &System, files: &[(PathBuf, String)], rebuild: &Rebuild, file: &str) -> anyhow::Result<()> {
     let action = rebuild.action();
     if let Some(action) = action {
-        announce(action);
+        announce(system, action);
     }
     match system.apply(files, action) {
         Ok(evaluation) => {
             if let (Some(evaluation), Some(action)) = (evaluation, action) {
-                finish(&evaluation, action);
+                finish(system, &evaluation, action);
             }
             Ok(())
         }

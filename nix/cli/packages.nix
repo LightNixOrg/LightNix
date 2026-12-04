@@ -5,6 +5,8 @@
 {
   nixpkgs ? <nixpkgs>,
   system ? builtins.currentSystem,
+  # "nixos", or "project" for the development shell of a project
+  scope ? "nixos",
   toml,
   # JSON list of attribute paths
   names,
@@ -28,13 +30,18 @@ let
 
   readToml = file: builtins.fromTOML (builtins.readFile file);
   recipeLib = import ../lib/recipes.nix { inherit lib; };
-  findRecipe = recipeLib.find (
-    recipeLib.table [
-      (readToml ../recipes/nixos/generated.toml)
-      (readToml ../recipes/nixos/curated.toml)
-      ((readToml toml).lightnix.recipes or { })
-    ]
-  );
+  # Recipes are NixOS settings; projects have none.
+  findRecipe =
+    if scope == "project" then
+      (_: null)
+    else
+      recipeLib.find (
+        recipeLib.table [
+          (readToml ../recipes/nixos/generated.toml)
+          (readToml ../recipes/nixos/curated.toml)
+          ((readToml toml).lightnix.recipes or { })
+        ]
+      );
 
   safe =
     default: value:

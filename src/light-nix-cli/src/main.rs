@@ -31,10 +31,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Set up a NixOS configuration directory (/etc/nixos) for LightNix
+    /// Set up a NixOS configuration directory (/etc/nixos) for LightNix, or
+    /// with `--project` a development shell in the working directory
     Init {
         #[command(flatten)]
         target: manage::Target,
+        /// Set up a development shell for the project in the working
+        /// directory (or --dir) instead
+        #[arg(long, conflicts_with = "user")]
+        project: bool,
         /// Pin the latest revision of this channel (e.g. nixos-unstable)
         /// instead of the nixpkgs the system uses today
         #[arg(long)]
@@ -91,7 +96,8 @@ enum Command {
         #[command(flatten)]
         rebuild: manage::Rebuild,
     },
-    /// Build the configuration with the pinned nixpkgs
+    /// Build the configuration with the pinned nixpkgs; for a project, build
+    /// the packages of its shell
     Rebuild {
         #[arg(value_enum, default_value_t = manage::ActionArg::Switch)]
         action: manage::ActionArg,
@@ -109,6 +115,19 @@ enum Command {
         rebuild: manage::Rebuild,
         #[arg(short, long)]
         yes: bool,
+    },
+    /// Enter the development shell of the project, or run a command in it:
+    /// `lnix shell -- cargo build`
+    Shell {
+        /// Only the packages and variables of the shell, not those of your
+        /// environment
+        #[arg(long)]
+        pure: bool,
+        /// A command to run in the shell instead of an interactive one
+        #[arg(last = true)]
+        command: Vec<String>,
+        #[command(flatten)]
+        target: manage::Target,
     },
     /// Search the packages of the nixpkgs the configuration is built with,
     /// e.g. `lnix search image editor`
@@ -212,12 +231,14 @@ fn run(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Init {
             target,
+            project,
             channel,
             rev,
             user,
             yes,
         } => manage::init(manage::InitArgs {
             target,
+            project,
             channel,
             rev,
             user,
@@ -253,6 +274,7 @@ fn run(command: Command) -> anyhow::Result<()> {
             rebuild,
             yes,
         } => manage::update(target, channel, rebuild, yes),
+        Command::Shell { pure, command, target } => manage::shell(target, pure, command),
         Command::Search {
             terms,
             limit,
