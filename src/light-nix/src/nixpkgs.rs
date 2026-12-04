@@ -1,0 +1,85 @@
+//! Resolving and fetching the nixpkgs revision pinned in `lnix.lock`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use light_nix_core::lock::{Pin, github_tarball};
+use serde::Deserialize;
+
+use crate::nix::{Nix, NixError, last_error_line, nix_path_expr, nix_string};
+
+/// The nixpkgs a machine currently evaluates `<nixpkgs>` (or a given tree) to.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Installed {
+    /// `None` for trees without `.git-revision`, e.g. a git checkout.
+    pub rev: Option<String>,
+    /// e.g. `26.11`
+    pub release: String,
+    #[serde(rename = "versionSuffix")]
+    pub version_suffix: String,
+}
+
+impl Installed {
+    /// The NixOS channel this nixpkgs most likely comes from.
+    pub fn channel(&self) -> String {
+        if self.version_suffix.starts_with("pre") {
+            "nixos-unstable".to_owned()
+        } else {
+            format!("nixos-{}", self.release)
+        }
+    }
+}
+
+pub fn installed(nix: &Nix, nixpkgs: Option<&Path>) -> Result<Installed, NixError> {
+    let lib = match nixpkgs {
+        Some(path) => format!("({} + \"/lib\")", nix_path_expr(&std::path::absolute(path)?)),
+        None => "<nixpkgs/lib>".to_owned(),
+    };
+    let expr = format!(
+        "let lib = import {lib}; in {{ \
+           rev = lib.trivial.revisionWithDefault null; \
+           release = lib.trivial.release; \
+           versionSuffix = lib.trivial.versionSuffix; \
+         }}"
+    );
+    Ok(serde_json::from_slice(&nix.eval_expr(&expr)?)?)
+}
+
+/// The latest revision of a channel, e.g. `nixos-unstable`.
+pub fn channel_rev(nix: &Nix, channel: &str) -> Result<String, NixError> {
+    // Nix caches the download for `tarball-ttl` (an hour by default).
+    let url = format!("https://channels.nixos.org/{channel}/git-revision");
+    let expr = format!("builtins.readFile (builtins.fetchurl {})", nix_string(&url));
+    let rev: String = serde_json::from_slice(&nix.eval_expr(&expr)?)?;
+    let rev = rev.trim();
+    if rev.len() != 40 || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(NixError::Eval(format!("`{url}` did not return a git revision")));
+    }
+    Ok(rev.to_owned())
+}
+
+/// Downloads a nixpkgs revision into the store and pins it. The store path
+/// is the one `builtins.fetchTarball` will look for, so it is not fetched again.
+pub fn pin(rev: &str, channel: Option<String>) -> Result<Pin, NixError> {
+    let url = github_tarball(rev);
+    let output = Command::new("nix-prefetch-url")
+        .args(["--unpack", "--name", "source", &url])
+        .output()
+        .map_err(NixError::Spawn)?;
+    if !output.status.success() {
+        return Err(NixError::Eval(last_error_line(&output.stderr)));
+    }
+    let sha256 = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok(Pin::github(rev, &sha256, channel))
+}
+
+/// The store path of a pinned nixpkgs, fetching it if necessary.
+pub fn realise(nix: &Nix, pin: &Pin) -> Result<PathBuf, NixError> {
+    let expr = format!(
+        "builtins.fetchTarball {{ url = {}; sha256 = {}; }}",
+        nix_string(&pin.url),
+        nix_string(&pin.sha256)
+    );
+    let path: String = serde_json::from_slice(&nix.eval_expr(&expr)?)?;
+    Ok(PathBuf::from(path))
+}

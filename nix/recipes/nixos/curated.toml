@@ -1,0 +1,89 @@
+# Hand-written NixOS recipes. They take precedence over generated.toml.
+# See nix/lib/recipes.nix for the format.
+
+[steam]
+description = "Steam, with 32-bit graphics libraries, controller udev rules and firewall settings"
+match = ["steam"]
+install = false
+unfree = ["steam-unwrapped", "steam-original", "steam-run"]
+set.programs.steam.enable = true
+
+[docker]
+description = "Docker daemon; the primary user joins the docker group"
+match = ["docker"]
+install = false
+set.virtualisation.docker.enable = true
+set.users.users."${user}".extraGroups = ["docker"]
+
+[podman]
+description = "Podman with its container configuration"
+match = ["podman"]
+install = false
+set.virtualisation.podman.enable = true
+
+[wireshark]
+description = "Wireshark; the primary user may capture packets"
+match = ["wireshark", "wireshark-qt", "wireshark-cli"]
+install = false
+set.programs.wireshark.enable = true
+set.programs.wireshark.package = "${package}"
+set.users.users."${user}".extraGroups = ["wireshark"]
+
+[virt-manager]
+description = "virt-manager with libvirtd; the primary user may manage virtual machines"
+match = ["virt-manager"]
+install = false
+set.programs.virt-manager.enable = true
+set.virtualisation.libvirtd.enable = true
+set.users.users."${user}".extraGroups = ["libvirtd"]
+
+[flatpak]
+description = "Flatpak with its system service and portals"
+match = ["flatpak"]
+install = false
+set.services.flatpak.enable = true
+
+[tailscale]
+description = "Tailscale with its daemon"
+match = ["tailscale"]
+install = false
+set.services.tailscale.enable = true
+
+[zsh]
+description = "zsh with completion and the system-wide configuration it needs"
+match = ["zsh"]
+install = false
+set.programs.zsh.enable = true
+
+[font]
+description = "Fonts are registered with fontconfig"
+install = "fonts.packages"
+matchRegex = ["nerd-fonts\\..+", ".*[-_]fonts([-_].*)?"]
+match = [
+  "cascadia-code",
+  "corefonts",
+  "fira-code",
+  "fira-code-symbols",
+  "font-awesome",
+  "hack-font",
+  "hackgen-font",
+  "hackgen-nf-font",
+  "inter",
+  "iosevka",
+  "ipaexfont",
+  "ipafont",
+  "jetbrains-mono",
+  "liberation_ttf",
+  "migu",
+  "moralerspace",
+  "plemoljp",
+  "plemoljp-nf",
+  "roboto",
+  "source-code-pro",
+  "source-han-mono",
+  "source-han-sans",
+  "source-han-serif",
+  "udev-gothic",
+  "udev-gothic-nf",
+  "vista-fonts",
+]

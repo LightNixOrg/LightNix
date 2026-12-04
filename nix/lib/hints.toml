@@ -1,0 +1,8 @@
+# Per-option decoding hints, for options whose type does not say how to write
+# them in TOML. Read by the Nix decoder (decode.nix) and by the schema
+# generator, keyed by the full option path.
+#
+# kind = "pkgs": an attribute path into nixpkgs, e.g. "linuxPackages_latest".
+
+[options."boot.kernelPackages"]
+kind = "pkgs"

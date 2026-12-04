@@ -4,11 +4,15 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
+use light_nix::recipe::Verifier;
 use light_nix::schema::Extractor;
+use light_nix_core::recipe;
 use light_nix_core::schema::json_schema::{self, JsonSchemaOptions};
 use light_nix_core::schema::model::Schema;
 use light_nix_core::schema::raw::RawDocument;
 use light_nix_core::schema::stats::Stats;
+
+mod manage;
 
 #[derive(Parser)]
 #[command(name = "lnix", version, about = "LightNix")]
@@ -19,9 +23,113 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Set up a NixOS configuration directory (/etc/nixos) for LightNix
+    Init {
+        #[command(flatten)]
+        target: manage::Target,
+        /// Pin the latest revision of this channel (e.g. nixos-unstable)
+        /// instead of the nixpkgs the system uses today
+        #[arg(long)]
+        channel: Option<String>,
+        /// Pin this nixpkgs git revision
+        #[arg(long)]
+        rev: Option<String>,
+        /// The main user of the machine (default: the user running sudo)
+        #[arg(long)]
+        user: Option<String>,
+        /// Do not ask for confirmation
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Install packages: add them to lightnix.toml and rebuild
+    Install {
+        #[arg(required = true)]
+        packages: Vec<String>,
+        #[command(flatten)]
+        target: manage::Target,
+        #[command(flatten)]
+        rebuild: manage::Rebuild,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Remove packages from lightnix.toml and rebuild
+    Remove {
+        #[arg(required = true)]
+        packages: Vec<String>,
+        #[command(flatten)]
+        target: manage::Target,
+        #[command(flatten)]
+        rebuild: manage::Rebuild,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Set an option in lightnix.toml and rebuild, e.g.
+    /// `lnix set services.openssh.enable true`
+    Set {
+        /// Dotted option path
+        option: String,
+        /// A TOML value (`true`, `22`, `["a", "b"]`); anything else is a string
+        value: String,
+        #[command(flatten)]
+        target: manage::Target,
+        #[command(flatten)]
+        rebuild: manage::Rebuild,
+    },
+    /// Remove an option from lightnix.toml and rebuild
+    Unset {
+        option: String,
+        #[command(flatten)]
+        target: manage::Target,
+        #[command(flatten)]
+        rebuild: manage::Rebuild,
+    },
+    /// Build the configuration with the pinned nixpkgs
+    Rebuild {
+        #[arg(value_enum, default_value_t = manage::ActionArg::Switch)]
+        action: manage::ActionArg,
+        #[command(flatten)]
+        target: manage::Target,
+    },
+    /// Move the pinned nixpkgs to the latest revision of its channel and rebuild
+    Update {
+        /// Follow this channel from now on
+        #[arg(long)]
+        channel: Option<String>,
+        #[command(flatten)]
+        target: manage::Target,
+        #[command(flatten)]
+        rebuild: manage::Rebuild,
+        #[arg(short, long)]
+        yes: bool,
+    },
     /// Option schema tooling
     #[command(subcommand)]
     Schema(SchemaCommand),
+    /// Recipe tooling
+    #[command(subcommand)]
+    Recipe(RecipeCommand),
+}
+
+#[derive(Subcommand)]
+enum RecipeCommand {
+    /// Generate recipes from a schema IR (nix/recipes/nixos/generated.toml)
+    Generate {
+        ir: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// nixpkgs the IR was extracted from (defaults to <nixpkgs>)
+        #[arg(long)]
+        nixpkgs: Option<PathBuf>,
+        #[arg(long)]
+        system: Option<String>,
+        /// Parallel evaluations (each uses ~0.7 GB of memory)
+        #[arg(short, long)]
+        jobs: Option<usize>,
+        /// Skip evaluating each recipe; applied recipes then keep installing
+        /// the package explicitly
+        #[arg(long)]
+        no_verify: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -56,7 +164,51 @@ enum SchemaCommand {
 
 fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
+        Command::Init {
+            target,
+            channel,
+            rev,
+            user,
+            yes,
+        } => manage::init(manage::InitArgs {
+            target,
+            channel,
+            rev,
+            user,
+            yes,
+        }),
+        Command::Install {
+            packages,
+            target,
+            rebuild,
+            yes,
+        } => manage::install(target, packages, rebuild, yes),
+        Command::Remove {
+            packages,
+            target,
+            rebuild,
+            yes,
+        } => manage::remove(target, packages, rebuild, yes),
+        Command::Set {
+            option,
+            value,
+            target,
+            rebuild,
+        } => manage::set(target, &option, &value, rebuild),
+        Command::Unset {
+            option,
+            target,
+            rebuild,
+        } => manage::unset(target, &option, rebuild),
+        Command::Rebuild { action, target } => manage::rebuild(target, action),
+        Command::Update {
+            channel,
+            target,
+            rebuild,
+            yes,
+        } => manage::update(target, channel, rebuild, yes),
         Command::Schema(command) => schema(command),
+        Command::Recipe(command) => recipe(command),
     }
 }
 
@@ -109,6 +261,59 @@ fn schema(command: SchemaCommand) -> anyhow::Result<()> {
                 include_internal,
             };
             write_json(&output, &json_schema::generate(&schema, &options))
+        }
+    }
+}
+
+fn recipe(command: RecipeCommand) -> anyhow::Result<()> {
+    match command {
+        RecipeCommand::Generate {
+            ir,
+            output,
+            nixpkgs,
+            system,
+            jobs,
+            no_verify,
+        } => {
+            let document = read_ir(&ir)?;
+            let candidates = recipe::candidates(&document);
+            let verified = if no_verify {
+                None
+            } else {
+                let mut verifier = Verifier {
+                    nixpkgs,
+                    system,
+                    ..Verifier::default()
+                };
+                if let Some(jobs) = jobs {
+                    verifier.jobs = jobs;
+                }
+                let to_verify = recipe::to_verify(&candidates);
+                let verified = verifier.verify(&to_verify)?;
+                eprintln!(
+                    "verified {} candidate(s) with {} nix call(s)",
+                    to_verify.len(),
+                    verified.nix_calls
+                );
+                Some(verified.results)
+            };
+            let recipes = recipe::build(&candidates, verified.as_ref());
+            let applied = recipes.iter().filter(|r| !r.enable.is_empty()).count();
+            let rejected = recipes.iter().filter(|r| r.note.is_some()).count();
+            eprintln!(
+                "{} recipe(s): {applied} applied, {rejected} not applied automatically, {} suggestion-only",
+                recipes.len(),
+                recipes.len() - applied - rejected,
+            );
+            let meta = |key: &str| document.meta.get(key).and_then(|v| v.as_str()).unwrap_or("unknown");
+            let header = format!(
+                "Generated by `lnix recipe generate` from nixpkgs {} ({}).\n\
+                 Do not edit: curated.toml takes precedence over this file.",
+                meta("nixpkgsVersion"),
+                meta("nixpkgsRevision"),
+            );
+            std::fs::write(&output, recipe::to_toml(&recipes, &header))
+                .with_context(|| format!("writing {}", output.display()))
         }
     }
 }

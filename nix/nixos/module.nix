@@ -1,0 +1,201 @@
+# Applies recipes to `lightnix.packages`.
+#
+# The module system collects definitions by attribute name before any option
+# value is known, so the shape of `config` here must not depend on `config`.
+# Every available recipe therefore contributes a definition guarded by
+# `mkIf`; which packages it applies to is decided inside the option values.
+{
+  userRecipes ? { },
+}:
+{
+  config,
+  options,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  inherit (lib)
+    filter
+    isList
+    isOption
+    isString
+    mkIf
+    mkMerge
+    splitString
+    ;
+
+  cfg = config.lightnix;
+  decode = import ../lib/decode.nix { inherit lib; };
+  recipeLib = import ../lib/recipes.nix { inherit lib; };
+
+  readToml = file: builtins.fromTOML (builtins.readFile file);
+  recipeDir = ../recipes/nixos;
+
+  table = recipeLib.table [
+    (readToml (recipeDir + "/generated.toml"))
+    (readToml (recipeDir + "/curated.toml"))
+    userRecipes
+  ];
+
+  # A recipe is usable when every option it touches exists in this nixpkgs.
+  declared = path: lib.hasAttrByPath path options && isOption (lib.getAttrFromPath path options);
+  setDeclared =
+    opts: set:
+    lib.all (
+      name:
+      opts ? ${name}
+      && (isOption opts.${name} || (builtins.isAttrs set.${name} && setDeclared opts.${name} set.${name}))
+    ) (builtins.attrNames set);
+  available =
+    recipe:
+    setDeclared options recipe.set
+    && (recipe.install == false || declared (splitString "." recipe.install));
+
+  usable = lib.filterAttrs (_: available) table;
+  findUsable = recipeLib.find usable;
+  findAny = recipeLib.find table;
+
+  entries = map (
+    entry:
+    let
+      e =
+        if isString entry then
+          {
+            name = entry;
+            recipe = null;
+          }
+        else
+          entry;
+    in
+    e
+    // {
+      resolved =
+        if e.recipe == "plain" then
+          null
+        else if e.recipe != null then
+          usable.${e.recipe}
+            or (throw "lightnix: recipe `${e.recipe}` for package `${e.name}` does not exist or does not apply to this nixpkgs")
+        else
+          findUsable e.name;
+    }
+  ) cfg.packages;
+
+  packagesOf = recipeName: map (e: e.name) (filter (e: e.resolved != null && e.resolved.name == recipeName) entries);
+
+  installTarget = e: if e.resolved == null then "environment.systemPackages" else e.resolved.install;
+
+  packageCtx = decode.context {
+    inherit pkgs;
+    baseDir = recipeDir;
+    path = [
+      "lightnix"
+      "packages"
+    ];
+  };
+
+  installs =
+    let
+      targets = lib.unique (
+        [ "environment.systemPackages" ] ++ filter isString (map (r: r.install) (builtins.attrValues usable))
+      );
+    in
+    map (
+      target:
+      lib.setAttrByPath (splitString "." target) (
+        map (e: decode.lookup packageCtx e.name) (filter (e: installTarget e == target) entries)
+      )
+    ) targets;
+
+  # Recipe values are defaults, so the user's own settings win. Values that
+  # merge (lists, attribute sets) keep normal priority: a default would be
+  # discarded entirely as soon as the user defines the option too.
+  mergeable =
+    type:
+    lib.elem type.name [
+      "listOf"
+      "attrsOf"
+      "lazyAttrsOf"
+      "submodule"
+      "attrs"
+    ]
+    || (type.name == "nullOr" && mergeable type.nestedTypes.elemType);
+  priority = option: value: if mergeable option.type then value else lib.mkDefault value;
+
+  substitute =
+    package:
+    let
+      user =
+        if cfg.primaryUser != null then
+          cfg.primaryUser
+        else
+          throw "lightnix: installing `${package}` needs `lightnix.primaryUser` to be set";
+      str =
+        s:
+        if lib.hasInfix "\${" s then
+          builtins.replaceStrings [ "\${package}" "\${user}" ] [
+            package
+            (if lib.hasInfix "\${user}" s then user else "")
+          ] s
+        else
+          s;
+      go =
+        v:
+        if isString v then
+          str v
+        else if isList v then
+          map go v
+        else if builtins.isAttrs v then
+          lib.mapAttrs' (name: value: lib.nameValuePair (str name) (go value)) v
+        else
+          v;
+    in
+    go;
+
+  recipeDefs = lib.mapAttrsToList (
+    name: recipe:
+    let
+      packages = packagesOf name;
+      ctx = decode.context {
+        inherit pkgs;
+        baseDir = recipeDir;
+        wrap = priority;
+      };
+    in
+    mkIf (packages != [ ]) (
+      decode.mapOptions (
+        c: option: value:
+        mkMerge (map (p: decode.decodeOptionValue c option (substitute p value)) packages)
+      ) ctx options recipe.set
+    )
+  ) (lib.filterAttrs (_: r: r.set != { }) usable);
+
+  unfreeNames = lib.concatMap (
+    name:
+    let
+      recipe = findAny name;
+    in
+    [ (lib.last (splitString "." name)) ] ++ (if recipe == null then [ ] else recipe.unfree)
+  ) (if isList cfg.allowUnfree then cfg.allowUnfree else [ ]);
+in
+{
+  config = mkMerge (
+    [
+      {
+        nixpkgs.config =
+          if cfg.allowUnfree == true then
+            { allowUnfree = true; }
+          else
+            mkIf (unfreeNames != [ ]) {
+              allowUnfreePredicate = pkg: lib.elem (lib.getName pkg) unfreeNames;
+            };
+
+        warnings = map (
+          e: "lightnix: the recipe for `${e.name}` does not apply to this nixpkgs; installing it as a plain package"
+        ) (filter (e: e.recipe == null && e.resolved == null && findAny e.name != null) entries);
+      }
+    ]
+    ++ installs
+    ++ recipeDefs
+  );
+}

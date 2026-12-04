@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use super::hints::Hints;
 use super::raw::{RawDocument, RawOption, RawType, Visibility};
 
 #[derive(Debug, Clone)]
@@ -107,11 +108,27 @@ fn known_custom(name: &str) -> Option<Ty> {
 }
 
 impl Schema {
+    /// Interprets the IR, applying the built-in [`Hints`].
     pub fn from_raw(raw: &RawDocument) -> Self {
+        Self::from_raw_with(raw, &Hints::builtin())
+    }
+
+    pub fn from_raw_with(raw: &RawDocument, hints: &Hints) -> Self {
+        let options = raw
+            .options
+            .iter()
+            .filter_map(OptionDecl::from_raw)
+            .map(|mut option| {
+                if let Some(hint) = hints.get(&option.path.join(".")) {
+                    option.ty = hint.ty();
+                }
+                option
+            })
+            .collect();
         Self {
             meta: raw.meta.clone(),
             root: Module {
-                options: raw.options.iter().filter_map(OptionDecl::from_raw).collect(),
+                options,
                 freeform: None,
             },
         }

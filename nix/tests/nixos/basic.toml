@@ -1,0 +1,30 @@
+system.stateVersion = "26.05"
+boot.isContainer = true
+networking.hostName = "lightnix-test"
+
+# nullOr int with a non-null default (5)
+boot.loader.timeout = "null"
+# float option, written as an integer
+location.latitude = 35
+# raw option, decoded through hints.toml
+boot.kernelPackages = "linuxPackages_latest"
+
+[lightnix]
+packages = [
+  "firefox",
+  "hello",
+  "git",
+  "steam",
+  "docker",
+  "wireshark",
+  "noto-fonts-cjk-sans",
+  "nerd-fonts.fira-code",
+  { name = "jetbrains-mono", recipe = "font" },
+]
+allowUnfree = ["steam"]
+primaryUser = "alice"
+
+[users.users.alice]
+isNormalUser = true
+extraGroups = ["wheel"]
+openssh.authorizedKeys.keyFiles = ["./keys/alice.pub"]

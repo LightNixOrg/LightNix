@@ -1,0 +1,63 @@
+# Recipe tables: how a package listed in `lightnix.packages` is installed.
+#
+# A recipe is a TOML table:
+#   match      = ["steam"]                 attribute paths it applies to
+#   matchRegex = ["nerd-fonts\\..*"]       POSIX ERE, whole attribute path
+#   install    = "fonts.packages"          option the package is added to;
+#                                          false when `set` installs it already
+#                                          (default: environment.systemPackages)
+#   set.programs.steam.enable = true       option definitions, in lightnix TOML;
+#                                          "${package}" and "${user}" are
+#                                          substituted below option names
+#   unfree     = ["steam-unwrapped"]       extra package names to allow when
+#                                          the package is in lightnix.allowUnfree
+#   suggest    = ["services.foo.enable"]   options to offer (CLI only)
+#
+# Tables are layered (generated < curated < user); a later layer replaces a
+# recipe of the same name and wins when several recipes match a package.
+{ lib }:
+let
+  inherit (builtins) match;
+  inherit (lib)
+    any
+    attrValues
+    findFirst
+    sort
+    ;
+
+  normalize = layer: name: recipe: {
+    inherit name layer;
+    description = recipe.description or null;
+    match = recipe.match or [ ];
+    matchRegex = recipe.matchRegex or [ ];
+    install = recipe.install or "environment.systemPackages";
+    set = recipe.set or { };
+    unfree = recipe.unfree or [ ];
+    suggest = recipe.suggest or [ ];
+  };
+in
+rec {
+  # Merges recipe layers, lowest priority first.
+  table =
+    layers:
+    builtins.foldl' (acc: layer: acc // lib.mapAttrs (normalize layer.index) layer.recipes) { } (
+      lib.imap0 (index: recipes: { inherit index recipes; }) layers
+    );
+
+  byPriority = recipes: sort (a: b: a.layer > b.layer) (attrValues recipes);
+
+  # The recipe for a package attribute path, or null.
+  find =
+    recipes:
+    let
+      ordered = byPriority recipes;
+      # listToAttrs keeps the first occurrence, i.e. the highest layer.
+      exact = builtins.listToAttrs (
+        lib.concatMap (r: map (m: lib.nameValuePair m r) r.match) ordered
+      );
+      patterned = builtins.filter (r: r.matchRegex != [ ]) ordered;
+    in
+    package:
+    exact.${package}
+      or (findFirst (r: any (re: match re package != null) r.matchRegex) null patterned);
+}

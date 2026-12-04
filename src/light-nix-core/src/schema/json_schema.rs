@@ -11,6 +11,9 @@ use super::stats::Repr;
 
 const DRAFT_07: &str = "http://json-schema.org/draft-07/schema#";
 
+/// How null is written in TOML, where the option accepts it.
+const NULL: &str = "null";
+
 #[derive(Debug, Clone)]
 pub struct JsonSchemaOptions {
     /// Reject keys that are not declared options (catches typos).
@@ -158,12 +161,15 @@ impl<'a> Generator<'a> {
             }
             Ty::Path | Ty::Package => json!({ "type": "string" }),
             Ty::Enum(values) => {
-                let values: Vec<&Value> =
-                    values.iter().filter(|v| !v.is_null() && is_plain(v)).collect();
-                if values.is_empty() {
+                let mut plain: Vec<Value> =
+                    values.iter().filter(|v| !v.is_null() && is_plain(v)).cloned().collect();
+                if values.iter().any(Value::is_null) {
+                    plain.push(NULL.into());
+                }
+                if plain.is_empty() {
                     json!({})
                 } else {
-                    json!({ "enum": values })
+                    json!({ "enum": plain })
                 }
             }
             Ty::List(elem) => {
@@ -173,7 +179,10 @@ impl<'a> Generator<'a> {
                 let items = self.ty_schema(elem, &join(hint, &format!("<{placeholder}>")));
                 json!({ "type": "object", "additionalProperties": items })
             }
-            Ty::NullOr(elem) => self.ty_schema(elem, hint),
+            Ty::NullOr(elem) => {
+                let schema = self.ty_schema(elem, hint);
+                any_of(vec![schema, json!({ "const": NULL })])
+            }
             Ty::OneOf(alternatives) => {
                 let schemas = alternatives
                     .iter()
@@ -357,6 +366,11 @@ fn documentation(option: &OptionDecl) -> String {
     }
     if contains_package(&option.ty) {
         facts.push("Packages are written as attribute paths, e.g. `\"firefox\"`.".into());
+    }
+    // Leaving a null-by-default option out is enough; only overriding a
+    // non-null default needs the convention.
+    if matches!(option.ty, Ty::NullOr(_)) && option.default.as_ref().is_some_and(|d| !d.is_null()) {
+        facts.push(format!("Write `\"{NULL}\"` to set it to null."));
     }
     if option.visible == Visibility::Hidden {
         facts.push("*Hidden option.*".into());

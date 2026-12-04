@@ -1,0 +1,13 @@
+system.stateVersion = "26.05"
+boot.isContainer = true
+
+# Explicit settings win over recipe defaults.
+programs.steam.enable = false
+
+[lightnix]
+packages = ["steam", "hello", { name = "zsh", recipe = "plain" }]
+allowUnfree = true
+
+[lightnix.recipes.greeting]
+match = ["hello"]
+set.environment.variables.LIGHTNIX_GREETING = "${package}"

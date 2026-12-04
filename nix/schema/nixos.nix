@@ -9,7 +9,8 @@
 let
   eval = import (nixpkgs + "/nixos/lib/eval-config.nix") {
     inherit system;
-    modules = [ ];
+    # The `[lightnix]` table, so that it is part of the schema.
+    modules = [ ../nixos/options.nix ];
   };
   inherit (eval.pkgs) lib;
   extractor = import ./extract.nix { inherit lib; };
