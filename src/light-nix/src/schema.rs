@@ -25,6 +25,10 @@ pub struct Extractor {
     pub nixpkgs: Option<PathBuf>,
     /// `builtins.currentSystem` when `None`.
     pub system: Option<String>,
+    /// A configuration.nix whose imports declare options too; it must import
+    /// the LightNix library. Without it, the schema has NixOS and LightNix
+    /// options only.
+    pub configuration: Option<PathBuf>,
     /// Parallel evaluations; see [`nix::default_jobs`].
     pub jobs: usize,
     /// Deferred submodules can contain deferred submodules; this bounds the
@@ -37,6 +41,7 @@ impl Default for Extractor {
         Self {
             nixpkgs: None,
             system: None,
+            configuration: None,
             jobs: nix::default_jobs(),
             max_rounds: 10,
         }
@@ -62,7 +67,17 @@ pub struct ExtractReport {
 impl Extractor {
     pub fn extract_nixos(&self) -> Result<Extraction, NixError> {
         let dir = nix::materialize(FILES)?;
-        let entry = dir.path().join("schema/nixos.nix");
+        let mut entry = dir.path().join("schema/nixos.nix");
+        if let Some(configuration) = &self.configuration {
+            // An entry with the configuration built in, since batched
+            // evaluations pass only the batch.
+            let wrapper = format!(
+                "{{ ... }}@args: import ./nixos.nix (args // {{ configuration = {}; }})\n",
+                nix::nix_path_expr(&std::path::absolute(configuration)?)
+            );
+            entry = dir.path().join("schema/with-configuration.nix");
+            std::fs::write(&entry, wrapper)?;
+        }
         let nix = Nix::new(self.nixpkgs.clone(), self.system.clone());
 
         let mut document: RawDocument = serde_json::from_slice(&nix.eval(&entry, &[])?)?;

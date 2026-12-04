@@ -13,13 +13,17 @@ use light_nix_core::config::{Config, ConfigError};
 use light_nix_core::diagnostic::{self, Diagnostic, Report};
 use light_nix_core::explain::{self, Problem, explain};
 use light_nix_core::lock::{self, Lock, LockError};
+use light_nix_core::nix_imports::{self, ImportPatch};
 use light_nix_core::nix_log::Log;
+use light_nix_core::schema::json_schema::{self, JsonSchemaOptions};
+use light_nix_core::schema::model::Schema;
 use light_nix_core::suggest;
 use serde::{Deserialize, Serialize};
 
 use crate::bundle;
 use crate::nix::{Arg, Nix, NixError, nix_path_expr, nix_string};
 use crate::nixpkgs;
+use crate::schema::Extractor;
 
 pub const CONFIG_FILE: &str = "lightnix.toml";
 pub const CONFIGURATION_NIX: &str = "configuration.nix";
@@ -88,6 +92,16 @@ pub struct Evaluation {
     pub drv_path: String,
     /// Warnings of the evaluation (`warnings` of NixOS and the like).
     pub warnings: Report,
+}
+
+/// The outcome of [`System::write_schema`].
+#[derive(Debug)]
+pub struct SchemaWritten {
+    pub path: PathBuf,
+    pub options: usize,
+    /// Why the options of configuration.nix's imports are missing; the
+    /// schema then allows undeclared keys.
+    pub without_configuration: Option<String>,
 }
 
 #[derive(Debug)]
@@ -223,6 +237,66 @@ impl System {
             Some(lock) => Ok(Some(nixpkgs::realise(&Nix::new(None, None), &lock.nixpkgs)?)),
             None => Ok(None),
         }
+    }
+
+    pub fn schema_path(&self) -> PathBuf {
+        self.bundle_dir().join(bundle::SCHEMA_FILE)
+    }
+
+    /// Writes the JSON Schema of lightnix.toml for editors: the options of
+    /// the pinned nixpkgs and of configuration.nix's imports. Options
+    /// declared elsewhere are unknown to it, so when configuration.nix
+    /// cannot be included the schema allows undeclared keys.
+    pub fn write_schema(&self) -> Result<SchemaWritten, SystemError> {
+        self.ensure_initialized()?;
+        let configuration = self.configuration_path();
+        let import = format!("./{}", bundle::DIR_NAME);
+        let imports_library = nix_imports::add_import(&read(&configuration)?, &import) == ImportPatch::Present;
+        let mut extractor = Extractor {
+            nixpkgs: self.nixpkgs()?,
+            configuration: imports_library.then_some(configuration),
+            ..Extractor::default()
+        };
+        let mut without_configuration =
+            (!imports_library).then(|| format!("configuration.nix does not import {import}"));
+        let extraction = match extractor.extract_nixos() {
+            Ok(extraction) => extraction,
+            Err(error) if extractor.configuration.is_some() => {
+                without_configuration = Some(format!("evaluating configuration.nix failed: {error}"));
+                extractor.configuration = None;
+                extractor.extract_nixos()?
+            }
+            Err(error) => return Err(error.into()),
+        };
+
+        let options = JsonSchemaOptions {
+            strict: without_configuration.is_none(),
+            ..JsonSchemaOptions::default()
+        };
+        let mut json = json_schema::generate(&Schema::from_raw(&extraction.document), &options);
+        if let serde_json::Value::Object(map) = &mut json {
+            map.insert(
+                "$comment".into(),
+                format!(
+                    "Written by lnix {}; `lnix schema write` writes it again, e.g. after adding modules \
+                     to configuration.nix.",
+                    env!("CARGO_PKG_VERSION")
+                )
+                .into(),
+            );
+        }
+        let path = self.schema_path();
+        write_atomic(&path, &serde_json::to_string(&json).map_err(NixError::from)?)?;
+        // Large and generated: no need to commit it with the configuration.
+        let ignore = self.bundle_dir().join(".gitignore");
+        if !ignore.exists() {
+            write_atomic(&ignore, &format!("{}\n", bundle::SCHEMA_FILE))?;
+        }
+        Ok(SchemaWritten {
+            path,
+            options: extraction.document.options.len(),
+            without_configuration,
+        })
     }
 
     /// Writes the Nix library, returning the files that changed.
@@ -499,6 +573,7 @@ pub fn initial_config(primary_user: Option<&str>) -> String {
     };
     format!(
         "\
+#:schema {schema}
 # LightNix settings: NixOS options, written in TOML.
 # Option names are those of https://search.nixos.org/options, e.g.
 #   services.openssh.enable = true
@@ -511,6 +586,7 @@ pub fn initial_config(primary_user: Option<&str>) -> String {
 # way they need, e.g. steam enables programs.steam.
 packages = []
 # The main user; recipes add them to groups such as `docker`.
-{user}"
+{user}",
+        schema = bundle::schema_reference(),
     )
 }

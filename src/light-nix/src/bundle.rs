@@ -7,6 +7,16 @@ use std::path::Path;
 
 pub const DIR_NAME: &str = "lightnix";
 
+/// The JSON Schema of lightnix.toml for editors, in the library directory
+/// but not part of it: `lnix schema write` writes it from the configuration.
+pub const SCHEMA_FILE: &str = "schema.json";
+
+/// The path of [`SCHEMA_FILE`] relative to lightnix.toml, as its
+/// `#:schema` directive gives it.
+pub fn schema_reference() -> String {
+    format!("./{DIR_NAME}/{SCHEMA_FILE}")
+}
+
 macro_rules! files {
     ($($path:literal => $source:literal),* $(,)?) => {
         &[$(($path, include_str!(concat!("../../../nix/", $source)))),*]

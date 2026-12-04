@@ -203,6 +203,18 @@ pub fn parse_path(path: &str) -> Result<Vec<String>, ConfigError> {
     Ok(keys.iter().map(|k| k.get().to_owned()).collect())
 }
 
+/// `text` with a `#:schema` directive in its first line, which points
+/// editors (taplo, tombi) to a JSON Schema; `None` when the comments that
+/// start the file have one already.
+pub fn add_schema_directive(text: &str, schema: &str) -> Option<String> {
+    let has = text
+        .lines()
+        .map(str::trim)
+        .take_while(|line| line.is_empty() || line.starts_with('#'))
+        .any(|line| line.starts_with("#:schema"));
+    (!has).then(|| format!("#:schema {schema}\n{text}"))
+}
+
 /// Parses a value given on the command line: TOML syntax when it is valid
 /// TOML (`true`, `22`, `["a", "b"]`, `"quoted"`), a string otherwise.
 pub fn parse_value(value: &str) -> Value {
@@ -649,5 +661,18 @@ isNormalUser = true
             ["users", "users", "a.b", "shell"]
         );
         assert!(parse_path("a..b").is_err());
+    }
+
+    #[test]
+    fn adds_a_schema_directive_once() {
+        let text = "# settings\n\n[lightnix]\npackages = []\n";
+        let added = add_schema_directive(text, "./lightnix/schema.json").unwrap();
+        assert_eq!(added, format!("#:schema ./lightnix/schema.json\n{text}"));
+        assert_eq!(add_schema_directive(&added, "./lightnix/schema.json"), None);
+        let later = "# settings\n#:schema ./other.json\nx = 1\n";
+        assert_eq!(add_schema_directive(later, "./lightnix/schema.json"), None);
+        // Only the comments that start the file count.
+        let inside = "x = 1\n#:schema ./other.json\n";
+        assert!(add_schema_directive(inside, "./lightnix/schema.json").is_some());
     }
 }

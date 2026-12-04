@@ -101,18 +101,26 @@ pub fn init(args: InitArgs) -> anyhow::Result<()> {
         );
     }
     let config_exists = system.config_path().is_file();
+    let directive = if config_exists {
+        config::add_schema_directive(&system::read(&system.config_path())?, &light_nix::bundle::schema_reference())
+    } else {
+        None
+    };
     let lock_exists = system.lock_path().is_file();
     let user = args.user.or_else(sudo_user);
     let import = format!("./{}", light_nix::bundle::DIR_NAME);
     let patch = nix_imports::add_import(&system::read(&configuration)?, &import);
 
     say!("lnix will set up {}:", system.dir.display());
-    if config_exists {
+    if directive.is_some() {
+        say!("  lightnix.toml       keep the existing file; add a #:schema line for editors");
+    } else if config_exists {
         say!("  lightnix.toml       keep the existing file");
     } else {
         say!("  lightnix.toml       create it for your settings");
     }
-    say!("  lightnix/           write the LightNix Nix library");
+    say!("  lightnix/           write the LightNix Nix library, and the option schema");
+    say!("                      editors (taplo, tombi) use to check lightnix.toml");
     if system.is_flake() {
         say!("  lnix.lock           not used: nixpkgs is pinned by flake.lock");
     } else if lock_exists {
@@ -138,6 +146,8 @@ pub fn init(args: InitArgs) -> anyhow::Result<()> {
 
     if !config_exists {
         system::write_atomic(&system.config_path(), &system::initial_config(user.as_deref()))?;
+    } else if let Some(text) = &directive {
+        system::write_atomic(&system.config_path(), text)?;
     }
     system.write_bundle()?;
     if let Some(lock) = &lock {
@@ -146,6 +156,7 @@ pub fn init(args: InitArgs) -> anyhow::Result<()> {
     if let ImportPatch::Patched(text) = &patch {
         system::write_atomic(&configuration, text)?;
     }
+    write_schema(&system);
 
     say!("\nDone. Next:");
     if patch == ImportPatch::NoImports {
@@ -373,7 +384,52 @@ pub fn update(target: Target, channel: Option<String>, rebuild: Rebuild, yes: bo
     say!("Downloading nixpkgs; this can take a while...");
     let updated = Lock::new(nixpkgs::pin(&rev, Some(channel))?);
     refresh_bundle(&system)?;
-    apply_files(&system, &[(system.lock_path(), updated.to_toml())], &rebuild, "lnix.lock")
+    apply_files(&system, &[(system.lock_path(), updated.to_toml())], &rebuild, "lnix.lock")?;
+    write_schema(&system);
+    Ok(())
+}
+
+/// `lnix schema write`
+pub fn schema(target: Target) -> anyhow::Result<()> {
+    let system = target.system();
+    let config = system.config_path();
+    if let Some(text) = config::add_schema_directive(&system::read(&config)?, &light_nix::bundle::schema_reference()) {
+        system::write_atomic(&config, &text)?;
+        say!("Added a #:schema line to lightnix.toml");
+    }
+    say!("Writing the option schema for editors...");
+    report_schema(&system.write_schema()?);
+    Ok(())
+}
+
+/// Writes the schema after a change that makes it stale; it is only for
+/// editors, so failing to is a warning.
+fn write_schema(system: &System) {
+    say!("Writing the option schema for editors...");
+    match system.write_schema() {
+        Ok(written) => report_schema(&written),
+        Err(error) => {
+            let mut report = Report::new();
+            report.push(
+                Diagnostic::warning(format!("the option schema for editors was not written: {error}"))
+                    .with_help("`lnix schema write` tries again"),
+            );
+            render::report(&report);
+        }
+    }
+}
+
+fn report_schema(written: &system::SchemaWritten) {
+    say!("  {} ({} options)", written.path.display(), written.options);
+    if let Some(reason) = &written.without_configuration {
+        let mut report = Report::new();
+        report.push(
+            Diagnostic::warning("the schema has no options of configuration.nix's imports")
+                .with_note(reason.clone())
+                .with_help("it allows unknown keys instead, so editors do not flag typos in option names"),
+        );
+        render::report(&report);
+    }
 }
 
 /// Writes lightnix.toml and rebuilds, restoring the file if the build fails.

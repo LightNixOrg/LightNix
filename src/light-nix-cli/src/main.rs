@@ -125,7 +125,7 @@ enum Command {
         #[command(flatten)]
         target: manage::Target,
     },
-    /// Option schema tooling
+    /// The option schema of lightnix.toml for editors, and schema tooling
     #[command(subcommand)]
     Schema(SchemaCommand),
     /// Recipe tooling
@@ -157,6 +157,13 @@ enum RecipeCommand {
 
 #[derive(Subcommand)]
 enum SchemaCommand {
+    /// Write lightnix/schema.json, the JSON Schema editors (taplo, tombi)
+    /// use to complete and check lightnix.toml; `init` and `update` write it
+    /// too, run this after adding modules to configuration.nix
+    Write {
+        #[command(flatten)]
+        target: manage::Target,
+    },
     /// Extract the NixOS option schema IR from nixpkgs
     Extract {
         /// nixpkgs source tree (defaults to <nixpkgs>)
@@ -164,6 +171,10 @@ enum SchemaCommand {
         nixpkgs: Option<PathBuf>,
         #[arg(long)]
         system: Option<String>,
+        /// Include the options declared by this configuration.nix's imports
+        /// (it must import the LightNix library)
+        #[arg(long)]
+        configuration: Option<PathBuf>,
         /// Parallel evaluations (each uses ~0.7 GB of memory)
         #[arg(short, long)]
         jobs: Option<usize>,
@@ -260,15 +271,18 @@ fn run(command: Command) -> anyhow::Result<()> {
 
 fn schema(command: SchemaCommand) -> anyhow::Result<()> {
     match command {
+        SchemaCommand::Write { target } => manage::schema(target),
         SchemaCommand::Extract {
             nixpkgs,
             system,
+            configuration,
             jobs,
             output,
         } => {
             let mut extractor = Extractor {
                 nixpkgs,
                 system,
+                configuration,
                 ..Extractor::default()
             };
             if let Some(jobs) = jobs {
