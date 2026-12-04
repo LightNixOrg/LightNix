@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 
+use light_nix::search::Index;
 use light_nix::system::{PackageInfo, RecipeInfo, System};
 use light_nix_core::diagnostic::{Diagnostic, Report};
 use light_nix_core::search::{self, Package};
@@ -23,27 +24,7 @@ pub struct SearchArgs {
 
 pub fn search(args: SearchArgs) -> anyhow::Result<()> {
     let system = args.target.system();
-    let nixpkgs = system.nixpkgs()?;
-    let index = light_nix::search::index(nixpkgs.as_deref(), |path| {
-        eprintln!(
-            "Indexing the packages of {} (once for this nixpkgs; this takes a while)...",
-            path.display()
-        );
-    })?;
-    if let Some(built) = &index.built {
-        if built.failed > 0 {
-            eprintln!("{} attribute(s) could not be evaluated and are left out", built.failed);
-        }
-        if let Some(error) = &built.uncached {
-            let mut warning = Diagnostic::warning(error.to_string());
-            if let Some(cause) = std::error::Error::source(error) {
-                warning = warning.with_note(cause.to_string());
-            }
-            let mut report = Report::new();
-            report.push(warning.with_help("it is built again next time"));
-            render::report(&report);
-        }
-    }
+    let index = load_index(&system)?;
 
     let found = search::search(&index.packages, &args.terms);
     if found.is_empty() {
@@ -85,6 +66,33 @@ pub fn search(args: SearchArgs) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// The package index of the configuration's nixpkgs, built if this is its
+/// first use.
+pub fn load_index(system: &System) -> anyhow::Result<Index> {
+    let nixpkgs = system.nixpkgs()?;
+    let index = light_nix::search::index(nixpkgs.as_deref(), |path| {
+        eprintln!(
+            "Indexing the packages of {} (once for this nixpkgs; this takes a while)...",
+            path.display()
+        );
+    })?;
+    if let Some(built) = &index.built {
+        if built.failed > 0 {
+            eprintln!("{} attribute(s) could not be evaluated and are left out", built.failed);
+        }
+        if let Some(error) = &built.uncached {
+            let mut warning = Diagnostic::warning(error.to_string());
+            if let Some(cause) = std::error::Error::source(error) {
+                warning = warning.with_note(cause.to_string());
+            }
+            let mut report = Report::new();
+            report.push(warning.with_help("it is built again next time"));
+            render::report(&report);
+        }
+    }
+    Ok(index)
 }
 
 fn nothing_found(packages: &[Package], terms: &[String]) -> Report {

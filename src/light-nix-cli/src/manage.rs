@@ -15,6 +15,7 @@ use light_nix_core::config::{self, Config, LIGHTNIX};
 use light_nix_core::diagnostic::{Diagnostic, Report};
 use light_nix_core::lock::Lock;
 use light_nix_core::nix_imports::{self, ImportPatch};
+use light_nix_core::search::{self, Package};
 use light_nix_core::suggest;
 
 use crate::render::{self, Afterword};
@@ -216,7 +217,14 @@ pub fn install(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: boo
     }
 
     let infos = system.query(&names)?;
-    let problems: Vec<Diagnostic> = infos.iter().filter_map(problem).collect();
+    // Missing names get offers from the package index, if it can be had.
+    let index = infos
+        .iter()
+        .any(|i| i.status == PackageStatus::Missing)
+        .then(|| crate::search::load_index(&system).ok())
+        .flatten();
+    let packages = index.as_ref().map(|i| i.packages.as_slice());
+    let problems: Vec<Diagnostic> = infos.iter().filter_map(|i| problem(i, packages)).collect();
     if !problems.is_empty() {
         return Err(refusal(problems, "nothing was installed"));
     }
@@ -477,16 +485,23 @@ fn refusal(problems: Vec<Diagnostic>, afterword: &str) -> anyhow::Error {
     anyhow::Error::new(report).context(Afterword(afterword.to_owned()))
 }
 
-fn problem(info: &PackageInfo) -> Option<Diagnostic> {
+/// What keeps a package from being installed; `index` is the package index,
+/// for offers in place of names that are not in nixpkgs.
+fn problem(info: &PackageInfo, index: Option<&[Package]>) -> Option<Diagnostic> {
     let name = &info.name;
     match info.status {
         PackageStatus::Missing => {
             let diagnostic = Diagnostic::error(format!("`{name}` is not in nixpkgs"));
             let close = suggest::closest(name, info.siblings.iter().map(String::as_str), 3);
-            Some(if close.is_empty() {
-                diagnostic.with_help(format!("search for it at https://search.nixos.org/packages?query={name}"))
-            } else {
-                diagnostic.with_help(format!("did you mean {}?", alternatives(&close)))
+            Some(match index {
+                Some(index) => match offers(name, &close, index) {
+                    Some(help) => diagnostic.with_help(help),
+                    None => diagnostic.with_help("`lnix search <words>` finds packages by name and description"),
+                },
+                None if close.is_empty() => {
+                    diagnostic.with_help(format!("search for it at https://search.nixos.org/packages?query={name}"))
+                }
+                None => diagnostic.with_help(format!("did you mean {}?", alternatives(&close))),
             })
         }
         PackageStatus::Set => {
@@ -512,6 +527,32 @@ fn problem(info: &PackageInfo) -> Option<Diagnostic> {
             "`{name}` has known vulnerabilities and is refused by nixpkgs"
         ))),
         PackageStatus::Package => None,
+    }
+}
+
+/// Packages to install instead of `name`, with their descriptions.
+fn offers(name: &str, close: &[&str], index: &[Package]) -> Option<String> {
+    let offered = search::alternatives(index, name, close, 5);
+    if offered.attrs.is_empty() {
+        return None;
+    }
+    let width = offered.attrs.iter().map(|attr| attr.chars().count()).max().unwrap_or(0);
+    let mut help = String::from("did you mean one of these?");
+    for attr in &offered.attrs {
+        let description = search::find(index, attr).map_or("", |p| p.description.trim());
+        let line = format!("  {attr:width$}  {}", shorten(description, 60));
+        help += &format!("\n{}", line.trim_end());
+    }
+    if offered.matches > offered.attrs.len() {
+        help += &format!("\n`lnix search {}` shows all {} matches", offered.query, offered.matches);
+    }
+    Some(help)
+}
+
+fn shorten(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text.to_owned(),
     }
 }
 

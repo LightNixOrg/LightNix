@@ -20,6 +20,13 @@ pub struct Package {
     pub unfree: bool,
 }
 
+/// The package at attribute path `attr`; `packages` must be sorted by
+/// attribute path, as indexes are.
+pub fn find<'a>(packages: &'a [Package], attr: &str) -> Option<&'a Package> {
+    let i = packages.binary_search_by(|p| p.attr.as_str().cmp(attr)).ok()?;
+    Some(&packages[i])
+}
+
 /// Packages matching every term (case-insensitive, in the attribute path,
 /// name, main program or description), best first: names before
 /// descriptions, top-level attributes before those in package sets, shorter
@@ -48,6 +55,63 @@ pub fn search<'a>(packages: &'a [Package], terms: &[String]) -> Vec<&'a Package>
         .collect();
     hits.sort_by(|(a, p), (b, q)| b.cmp(a).then(p.attr.len().cmp(&q.attr.len())).then(p.attr.cmp(&q.attr)));
     hits.into_iter().map(|(_, package)| package).collect()
+}
+
+/// What to offer in place of a name that is not in nixpkgs.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Alternatives {
+    /// Attribute paths, best first.
+    pub attrs: Vec<String>,
+    /// The search that found them: the name, or its first words when the
+    /// whole name finds nothing.
+    pub query: String,
+    /// Packages the search finds, of which `attrs` shows some.
+    pub matches: usize,
+}
+
+/// Up to `limit` packages to offer in place of `name`: those whose names
+/// match it (`ripgrep` for `rg`, `obs-studio` for `obs`), then `close`
+/// spellings of it (`firefox` for `firefxo`), then packages whose
+/// descriptions mention it. A name that finds nothing is searched for
+/// without its last words (`vscode` for `vscode-insiders`).
+pub fn alternatives(packages: &[Package], name: &str, close: &[&str], limit: usize) -> Alternatives {
+    let words: Vec<String> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let queries = std::iter::once(vec![name.to_lowercase()]).chain((1..words.len()).rev().map(|n| words[..n].to_vec()));
+    let (terms, found) = queries
+        .map(|terms| {
+            let found = search(packages, &terms);
+            (terms, found)
+        })
+        .find(|(_, found)| !found.is_empty())
+        .unwrap_or_default();
+    // Name matches score above description matches (see `Fields::score`).
+    let (by_name, by_description): (Vec<&Package>, Vec<&Package>) = found.iter().partition(|p| {
+        let fields = Fields::of(p);
+        terms.iter().all(|t| fields.score(t).is_some_and(|score| score >= 40))
+    });
+    let mut attrs: Vec<String> = Vec::new();
+    let candidates = by_name
+        .iter()
+        .map(|p| p.attr.as_str())
+        .chain(close.iter().copied())
+        .chain(by_description.iter().map(|p| p.attr.as_str()));
+    for attr in candidates {
+        if attrs.len() == limit {
+            break;
+        }
+        if !attrs.iter().any(|a| a == attr) {
+            attrs.push(attr.to_owned());
+        }
+    }
+    Alternatives {
+        attrs,
+        query: terms.join(" "),
+        matches: found.len(),
+    }
 }
 
 /// Package sets of a programming language, whose packages are libraries.
@@ -101,10 +165,14 @@ impl Fields {
             90
         } else if self.program == term {
             85
-        } else if self.name.starts_with(term) || self.pname.starts_with(term) {
+        } else if names.iter().any(|n| whole_word(n, term)) {
+            // `google-chrome` for `chrome`
             70
+        } else if self.name.starts_with(term) || self.pname.starts_with(term) {
+            // `chromedriver`
+            60
         } else if names.iter().any(|n| at_word(n, term)) {
-            55
+            50
         } else if self.attr.contains(term) || names.iter().any(|n| n.contains(term)) {
             40
         } else if at_word(&self.description, term) {
@@ -122,6 +190,14 @@ impl Fields {
 fn at_word(text: &str, term: &str) -> bool {
     text.match_indices(term)
         .any(|(i, _)| text[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric()))
+}
+
+/// Whether `term` is a word of `text`.
+fn whole_word(text: &str, term: &str) -> bool {
+    let boundary = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+    text.match_indices(term).any(|(i, _)| {
+        boundary(text[..i].chars().next_back()) && boundary(text[i + term.len()..].chars().next())
+    })
 }
 
 #[cfg(test)]
@@ -209,6 +285,40 @@ mod tests {
     }
 
     #[test]
+    fn offers_name_matches_then_spellings_then_descriptions() {
+        let mut rg = package("ripgrep", "ripgrep", "Searches directories for a regex");
+        rg.program = "rg".to_owned();
+        let packages = [
+            package("R", "R", "Statistical computing"),
+            package("firefox", "firefox", "Web browser"),
+            package("mg", "mg", "Micro GNU/emacs"),
+            package("pandoc", "pandoc", "Converts org files to markdown"),
+            rg,
+        ];
+        let offer = |name, close: &[&str]| alternatives(&packages, name, close, 3);
+        assert_eq!(
+            offer("rg", &["R", "mg"]),
+            Alternatives {
+                attrs: vec!["ripgrep".into(), "R".into(), "mg".into()],
+                query: "rg".into(),
+                matches: 2,
+            }
+        );
+        assert_eq!(offer("firefxo", &["firefox"]).attrs, ["firefox"]);
+        assert_eq!(offer("org", &[]).attrs, ["pandoc"]);
+        let shorter = offer("firefox-nightly-bin", &[]);
+        assert_eq!((shorter.attrs, shorter.query.as_str()), (vec!["firefox".to_owned()], "firefox"));
+        assert!(offer("zzz", &[]).attrs.is_empty());
+    }
+
+    #[test]
+    fn finds_by_attribute_path() {
+        let packages = [package("a", "a", ""), package("b.c", "c", ""), package("d", "d", "")];
+        assert_eq!(find(&packages, "b.c").map(|p| p.pname.as_str()), Some("c"));
+        assert_eq!(find(&packages, "c"), None);
+    }
+
+    #[test]
     fn needs_every_term() {
         let packages = [
             package("gimp", "gimp", "GNU Image Manipulation Program"),
@@ -230,6 +340,8 @@ mod tests {
         let packages = [rg, package("sorg", "sorg", "Not this one")];
         assert_eq!(attrs(search(&packages, &terms(&["rg"]))), ["ripgrep", "sorg"]);
         assert!(at_word("gnu image manipulation", "image"));
+        assert!(whole_word("google-chrome", "chrome"));
+        assert!(!whole_word("chromedriver", "chrome"));
         assert!(!at_word("imagemagick-like", "magick"));
     }
 }
