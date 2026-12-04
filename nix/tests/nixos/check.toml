@@ -1,0 +1,26 @@
+# Problems nix/cli/check.nix must find, all at once.
+boot.loader.timeout = "null"
+
+[lightnix]
+packages = ["firefox", "firefxo", { name = "steam", recipe = "nope" }, "docker"]
+
+[networking]
+hostName = "from-toml"
+hostname = "x"
+firewall.enable = "yes"
+firewall.allowedTCPPorts = [22, "ssh"]
+
+[services.openssh]
+enable = true
+settings.PermitRootLogin = "no"
+settings.UnknownButFreeform = "fine"
+
+[programs.firefox]
+package = "firefxo"
+
+[users.users.alice]
+isNormalUser = true
+shel = "bash"
+
+[time]
+timeZone = "Asia/Tokyo"

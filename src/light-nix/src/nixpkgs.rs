@@ -62,10 +62,9 @@ pub fn channel_rev(nix: &Nix, channel: &str) -> Result<String, NixError> {
 /// is the one `builtins.fetchTarball` will look for, so it is not fetched again.
 pub fn pin(rev: &str, channel: Option<String>) -> Result<Pin, NixError> {
     let url = github_tarball(rev);
-    let output = Command::new("nix-prefetch-url")
-        .args(["--unpack", "--name", "source", &url])
-        .output()
-        .map_err(NixError::Spawn)?;
+    let mut command = Command::new("nix-prefetch-url");
+    command.args(["--unpack", "--name", "source", &url]);
+    let output = command.output().map_err(NixError::spawn(&command))?;
     if !output.status.success() {
         return Err(NixError::Eval(last_error_line(&output.stderr)));
     }

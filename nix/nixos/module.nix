@@ -18,7 +18,6 @@ let
   inherit (lib)
     filter
     isList
-    isOption
     isString
     mkIf
     mkMerge
@@ -38,24 +37,12 @@ let
     userRecipes
   ];
 
-  # A recipe is usable when every option it touches exists in this nixpkgs.
-  declared = path: lib.hasAttrByPath path options && isOption (lib.getAttrFromPath path options);
-  setDeclared =
-    opts: set:
-    lib.all (
-      name:
-      opts ? ${name}
-      && (isOption opts.${name} || (builtins.isAttrs set.${name} && setDeclared opts.${name} set.${name}))
-    ) (builtins.attrNames set);
-  available =
-    recipe:
-    setDeclared options recipe.set
-    && (recipe.install == false || declared (splitString "." recipe.install));
-
-  usable = lib.filterAttrs (_: available) table;
+  usable = lib.filterAttrs (_: recipeLib.available options) table;
   findUsable = recipeLib.find usable;
   findAny = recipeLib.find table;
 
+  # lnix matches the messages thrown here to point at the package in
+  # lightnix.toml (light-nix-core explain.rs); keep the wording in step.
   entries = map (
     entry:
     let

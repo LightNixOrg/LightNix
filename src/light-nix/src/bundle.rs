@@ -15,6 +15,7 @@ macro_rules! files {
 
 pub const FILES: &[(&str, &str)] = files! {
     "default.nix" => "entry.nix",
+    "cli/check.nix" => "cli/check.nix",
     "cli/packages.nix" => "cli/packages.nix",
     "lib/decode.nix" => "lib/decode.nix",
     "lib/hints.toml" => "lib/hints.toml",

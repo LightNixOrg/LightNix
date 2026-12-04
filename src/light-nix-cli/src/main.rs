@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
@@ -12,6 +13,8 @@ use light_nix_core::schema::model::Schema;
 use light_nix_core::schema::raw::RawDocument;
 use light_nix_core::schema::stats::Stats;
 
+#[macro_use]
+mod render;
 mod manage;
 
 #[derive(Parser)]
@@ -19,6 +22,10 @@ mod manage;
 struct Cli {
     #[command(subcommand)]
     command: Command,
+    /// How to print errors and warnings: for people, or as JSON lines on
+    /// stdout (other output then goes to stderr)
+    #[arg(long, global = true, value_enum, default_value_t = render::MessageFormat::Human)]
+    message_format: render::MessageFormat,
 }
 
 #[derive(Subcommand)]
@@ -162,8 +169,20 @@ enum SchemaCommand {
     },
 }
 
-fn main() -> anyhow::Result<()> {
-    match Cli::parse().command {
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    render::set_format(cli.message_format);
+    match run(cli.command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            render::error(&error);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(command: Command) -> anyhow::Result<()> {
+    match command {
         Command::Init {
             target,
             channel,

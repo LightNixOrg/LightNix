@@ -89,7 +89,7 @@ let
           suggest
           unfree
           ;
-        needsUser = lib.hasInfix "\${user}" (builtins.toJSON recipe.set);
+        needsUser = recipeLib.needsUser recipe;
       };
 
   info =

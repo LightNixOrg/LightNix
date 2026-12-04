@@ -16,6 +16,18 @@ let
     };
 
   basic = eval ./basic.toml;
+
+  problems = import ../../cli/check.nix {
+    inherit nixpkgs system;
+    configuration = {
+      imports = [ (import ../../nixos { toml = ./check.toml; }) ];
+      networking.hostName = "from-nix";
+    };
+    toml = ./check.toml;
+  };
+  found =
+    kind: path:
+    lib.any (p: p.kind == kind && p.path == path) problems;
   override = eval ./override.toml;
 
   names = map lib.getName;
@@ -73,3 +85,62 @@ check "steam recipe enables programs.steam" b.programs.steam.enable
 ++ check "user recipes apply" (o.environment.variables.LIGHTNIX_GREETING == "hello")
 ++ check "user recipes keep plain installation by default" (has "hello" o.environment.systemPackages)
 ++ check "allowUnfree = true" o.nixpkgs.config.allowUnfree
+++ check "check: unknown options" (
+  found "unknown" [
+    "networking"
+    "hostname"
+  ]
+  && found "unknown" [
+    "users"
+    "users"
+    "alice"
+    "shel"
+  ]
+)
+++ check "check: wrong types, also in lists" (
+  found "type" [
+    "networking"
+    "firewall"
+    "enable"
+  ]
+  && found "type" [
+    "networking"
+    "firewall"
+    "allowedTCPPorts"
+    1
+  ]
+)
+++ check "check: missing packages" (
+  found "package" [
+    "programs"
+    "firefox"
+    "package"
+  ]
+  && found "package" [
+    "lightnix"
+    "packages"
+    1
+  ]
+)
+++ check "check: missing recipes" (
+  found "recipe" [
+    "lightnix"
+    "packages"
+    2
+    "recipe"
+  ]
+)
+++ check "check: recipes that need primaryUser" (
+  found "user" [
+    "lightnix"
+    "packages"
+    3
+  ]
+)
+++ check "check: conflicts with other modules" (
+  found "conflict" [
+    "networking"
+    "hostName"
+  ]
+)
+++ check "check: nothing else" (lib.length problems == 9)

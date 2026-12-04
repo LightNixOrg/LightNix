@@ -145,6 +145,8 @@ let
     else
       left;
 
+  # lnix matches this message to point at the value (light-nix-core
+  # explain.rs); keep the wording in step.
   lookup =
     ctx: name:
     lib.attrByPath (lib.splitString "." (lib.removePrefix "pkgs." name)) (throw
@@ -235,10 +237,14 @@ in
 {
   inherit
     acceptsNull
+    convertible
     decodeOptionValue
     decodeValue
+    fits
+    hints
     lookup
     mapOptions
+    pickBranch
     ;
 
   # `wrap option value` post-processes every decoded option value, including

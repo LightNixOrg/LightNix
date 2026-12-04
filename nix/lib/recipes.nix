@@ -46,6 +46,26 @@ rec {
 
   byPriority = recipes: sort (a: b: a.layer > b.layer) (attrValues recipes);
 
+  # Whether every option a recipe touches exists in `options` (the recipe
+  # applies to this nixpkgs).
+  available =
+    options: recipe:
+    let
+      declared = path: lib.hasAttrByPath path options && lib.isOption (lib.getAttrFromPath path options);
+      setDeclared =
+        opts: set:
+        lib.all (
+          name:
+          opts ? ${name}
+          && (lib.isOption opts.${name} || (builtins.isAttrs set.${name} && setDeclared opts.${name} set.${name}))
+        ) (builtins.attrNames set);
+    in
+    setDeclared options recipe.set
+    && (recipe.install == false || declared (lib.splitString "." recipe.install));
+
+  # Whether installing a package with `recipe` needs `lightnix.primaryUser`.
+  needsUser = recipe: lib.hasInfix "\${user}" (builtins.toJSON recipe.set);
+
   # The recipe for a package attribute path, or null.
   find =
     recipes:

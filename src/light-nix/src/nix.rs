@@ -17,8 +17,12 @@ use serde::de::DeserializeOwned;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NixError {
-    #[error("failed to run nix-instantiate")]
-    Spawn(#[source] std::io::Error),
+    #[error("failed to run {program}")]
+    Spawn {
+        program: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error("nix evaluation failed: {0}")]
@@ -27,6 +31,21 @@ pub enum NixError {
     Decode(#[from] serde_json::Error),
     #[error("expected {expected} results from a batch, got {got}")]
     BatchSize { expected: usize, got: usize },
+}
+
+impl NixError {
+    /// For `map_err` on running `command`.
+    pub fn spawn(command: &Command) -> impl FnOnce(std::io::Error) -> NixError + use<> {
+        let program = command.get_program().to_string_lossy().into_owned();
+        move |source| {
+            let source = if source.kind() == std::io::ErrorKind::NotFound {
+                std::io::Error::new(source.kind(), format!("{program} is not installed; is this NixOS?"))
+            } else {
+                source
+            };
+            NixError::Spawn { program, source }
+        }
+    }
 }
 
 /// An argument of an evaluated function.
@@ -93,7 +112,7 @@ impl Nix {
 
     fn run(&self, mut command: Command) -> Result<Vec<u8>, NixError> {
         self.calls.fetch_add(1, Ordering::Relaxed);
-        let output = command.output().map_err(NixError::Spawn)?;
+        let output = command.output().map_err(NixError::spawn(&command))?;
         if output.status.success() {
             Ok(output.stdout)
         } else {

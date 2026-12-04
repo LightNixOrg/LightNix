@@ -9,12 +9,15 @@ use clap::{Args, ValueEnum};
 use light_nix::nix::Nix;
 use light_nix::nixpkgs;
 use light_nix::system::{
-    self, Action, ApplyError, PackageInfo, PackageStatus, RecipeInfo, System, SystemError,
+    self, Action, ApplyError, Evaluation, PackageInfo, PackageStatus, RecipeInfo, System, SystemError,
 };
 use light_nix_core::config::{self, Config, LIGHTNIX};
+use light_nix_core::diagnostic::{Diagnostic, Report};
 use light_nix_core::lock::Lock;
 use light_nix_core::nix_imports::{self, ImportPatch};
 use light_nix_core::suggest;
+
+use crate::render::{self, Afterword};
 
 #[derive(Args)]
 pub struct Target {
@@ -103,24 +106,24 @@ pub fn init(args: InitArgs) -> anyhow::Result<()> {
     let import = format!("./{}", light_nix::bundle::DIR_NAME);
     let patch = nix_imports::add_import(&system::read(&configuration)?, &import);
 
-    println!("lnix will set up {}:", system.dir.display());
+    say!("lnix will set up {}:", system.dir.display());
     if config_exists {
-        println!("  lightnix.toml       keep the existing file");
+        say!("  lightnix.toml       keep the existing file");
     } else {
-        println!("  lightnix.toml       create it for your settings");
+        say!("  lightnix.toml       create it for your settings");
     }
-    println!("  lightnix/           write the LightNix Nix library");
+    say!("  lightnix/           write the LightNix Nix library");
     if system.is_flake() {
-        println!("  lnix.lock           not used: nixpkgs is pinned by flake.lock");
+        say!("  lnix.lock           not used: nixpkgs is pinned by flake.lock");
     } else if lock_exists {
-        println!("  lnix.lock           keep the pinned nixpkgs");
+        say!("  lnix.lock           keep the pinned nixpkgs");
     } else {
-        println!("  lnix.lock           pin nixpkgs (downloads it once)");
+        say!("  lnix.lock           pin nixpkgs (downloads it once)");
     }
     match &patch {
-        ImportPatch::Present => println!("  configuration.nix   imports {import} already"),
-        ImportPatch::Patched(_) => println!("  configuration.nix   add {import} to imports"),
-        ImportPatch::NoImports => println!("  configuration.nix   no imports list found; you add {import} yourself"),
+        ImportPatch::Present => say!("  configuration.nix   imports {import} already"),
+        ImportPatch::Patched(_) => say!("  configuration.nix   add {import} to imports"),
+        ImportPatch::NoImports => say!("  configuration.nix   no imports list found; you add {import} yourself"),
     }
     if !confirm(args.yes)? {
         return Ok(());
@@ -144,15 +147,15 @@ pub fn init(args: InitArgs) -> anyhow::Result<()> {
         system::write_atomic(&configuration, text)?;
     }
 
-    println!("\nDone. Next:");
+    say!("\nDone. Next:");
     if patch == ImportPatch::NoImports {
-        println!("  - add `imports = [ {import} ];` to {}", configuration.display());
+        say!("  - add `imports = [ {import} ];` to {}", configuration.display());
     }
     if system.is_flake() {
-        println!("  - `git add lightnix.toml lightnix` (flakes only see tracked files)");
+        say!("  - `git add lightnix.toml lightnix` (flakes only see tracked files)");
     }
-    println!("  - `sudo lnix rebuild` to build the system with LightNix");
-    println!("  - `sudo lnix install <package>` to install packages");
+    say!("  - `sudo lnix rebuild` to build the system with LightNix");
+    say!("  - `sudo lnix install <package>` to install packages");
     Ok(())
 }
 
@@ -177,7 +180,7 @@ fn pin_nixpkgs(
             }
         }
     };
-    println!(
+    say!(
         "Downloading nixpkgs {} ({}); this can take a while...",
         &rev[..rev.len().min(12)],
         channel.as_deref().unwrap_or("no channel")
@@ -192,7 +195,7 @@ pub fn install(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: boo
     let mut names = Vec::new();
     for name in packages.iter().map(|p| p.strip_prefix("pkgs.").unwrap_or(p)) {
         if listed.iter().any(|p| p.name == name) {
-            println!("{name} is installed already");
+            say!("{name} is installed already");
         } else if !names.iter().any(|n| n == name) {
             names.push(name.to_owned());
         }
@@ -202,9 +205,9 @@ pub fn install(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: boo
     }
 
     let infos = system.query(&names)?;
-    let problems: Vec<String> = infos.iter().filter_map(problem).collect();
+    let problems: Vec<Diagnostic> = infos.iter().filter_map(problem).collect();
     if !problems.is_empty() {
-        bail!("cannot install:\n  {}", problems.join("\n  "));
+        return Err(refusal(problems, "nothing was installed"));
     }
 
     let unfree = config.allow_unfree()?;
@@ -222,12 +225,12 @@ pub fn install(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: boo
     };
     let user = new_user.as_deref().or(config.primary_user()).map(str::to_owned);
 
-    println!("Installing:");
+    say!("Installing:");
     for info in &infos {
         print_package(info, user.as_deref(), !unfree.allows(&info.name));
     }
     if let Some(user) = &new_user {
-        println!("Setting lightnix.primaryUser = \"{user}\" (used by the recipes above)");
+        say!("Setting lightnix.primaryUser = \"{user}\" (used by the recipes above)");
     }
     if !confirm(yes)? {
         return Ok(());
@@ -250,9 +253,9 @@ pub fn install(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: boo
         .flat_map(|r| &r.suggest)
         .collect();
     if !suggestions.is_empty() {
-        println!("\nRelated settings you may want (`lnix set <option> true`):");
+        say!("\nRelated settings you may want (`lnix set <option> true`):");
         for option in suggestions {
-            println!("  {option}");
+            say!("  {option}");
         }
     }
     Ok(())
@@ -270,19 +273,22 @@ pub fn remove(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: bool
         .collect();
     if !missing.is_empty() {
         let listed: Vec<&str> = listed.iter().map(|p| p.name.as_str()).collect();
-        let hints: Vec<String> = missing
+        let problems = missing
             .iter()
-            .map(|n| match suggest::closest(n, listed.iter().copied(), 1).first() {
-                Some(close) => format!("`{n}` is not in lightnix.packages (did you mean `{close}`?)"),
-                None => format!("`{n}` is not in lightnix.packages"),
+            .map(|n| {
+                let diagnostic = Diagnostic::error(format!("`{n}` is not in lightnix.packages"));
+                match suggest::closest(n, listed.iter().copied(), 1).first() {
+                    Some(close) => diagnostic.with_help(format!("did you mean `{close}`?")),
+                    None => diagnostic,
+                }
             })
             .collect();
-        bail!("cannot remove:\n  {}", hints.join("\n  "));
+        return Err(refusal(problems, "nothing was removed"));
     }
 
-    println!("Removing:");
+    say!("Removing:");
     for name in &names {
-        println!("  - {name}");
+        say!("  - {name}");
     }
     if !confirm(yes)? {
         return Ok(());
@@ -300,7 +306,7 @@ pub fn set(target: Target, option: &str, value: &str, rebuild: Rebuild) -> anyho
     let path = config::parse_path(option)?;
     let path: Vec<&str> = path.iter().map(String::as_str).collect();
     let value = config::parse_value(value);
-    println!("{option} = {}", value.to_string().trim());
+    say!("{option} = {}", value.to_string().trim());
     config.set(&path, value)?;
     apply(&system, &config, &rebuild)
 }
@@ -322,7 +328,26 @@ pub fn rebuild(target: Target, action: ActionArg) -> anyhow::Result<()> {
         return Err(SystemError::NotInitialized(system.dir).into());
     }
     refresh_bundle(&system)?;
-    Ok(system.rebuild(action.into())?)
+    let action = action.into();
+    announce(action);
+    let evaluation = system.rebuild(action)?;
+    finish(&evaluation, action);
+    Ok(())
+}
+
+fn announce(action: Action) {
+    say!("Evaluating the configuration...");
+    if action != Action::Check {
+        say!("Building it with nixos-rebuild:");
+    }
+}
+
+/// nixos-rebuild shows the warnings itself; `check` only evaluates.
+fn finish(evaluation: &Evaluation, action: Action) {
+    if action == Action::Check {
+        render::report(&evaluation.warnings);
+        say!("The configuration is valid: {}", evaluation.drv_path);
+    }
 }
 
 pub fn update(target: Target, channel: Option<String>, rebuild: Rebuild, yes: bool) -> anyhow::Result<()> {
@@ -338,35 +363,43 @@ pub fn update(target: Target, channel: Option<String>, rebuild: Rebuild, yes: bo
     };
     let rev = nixpkgs::channel_rev(&Nix::new(None, None), &channel)?;
     if rev == lock.nixpkgs.rev && Some(&channel) == lock.nixpkgs.channel.as_ref() {
-        println!("nixpkgs is up to date ({channel} {})", lock.nixpkgs.short_rev());
+        say!("nixpkgs is up to date ({channel} {})", lock.nixpkgs.short_rev());
         return Ok(());
     }
-    println!("nixpkgs: {} -> {} ({channel})", lock.nixpkgs.short_rev(), &rev[..12]);
+    say!("nixpkgs: {} -> {} ({channel})", lock.nixpkgs.short_rev(), &rev[..12]);
     if !confirm(yes)? {
         return Ok(());
     }
-    println!("Downloading nixpkgs; this can take a while...");
+    say!("Downloading nixpkgs; this can take a while...");
     let updated = Lock::new(nixpkgs::pin(&rev, Some(channel))?);
     refresh_bundle(&system)?;
-    let result = system.apply(&[(system.lock_path(), updated.to_toml())], rebuild.action());
-    report(result, "lnix.lock")
+    apply_files(&system, &[(system.lock_path(), updated.to_toml())], &rebuild, "lnix.lock")
 }
 
 /// Writes lightnix.toml and rebuilds, restoring the file if the build fails.
 fn apply(system: &System, config: &Config, rebuild: &Rebuild) -> anyhow::Result<()> {
     refresh_bundle(system)?;
-    let result = system.apply(&[(system.config_path(), config.to_string())], rebuild.action());
-    report(result, "lightnix.toml")
+    apply_files(system, &[(system.config_path(), config.to_string())], rebuild, "lightnix.toml")
 }
 
-fn report(result: Result<(), ApplyError>, file: &str) -> anyhow::Result<()> {
-    match result {
-        Ok(()) => Ok(()),
-        Err(ApplyError::Rebuild { error, restored: true }) => {
-            Err(anyhow::Error::new(error).context(format!("the build failed; {file} was restored")))
+/// Writes `files` and rebuilds, restoring them if that fails.
+fn apply_files(system: &System, files: &[(PathBuf, String)], rebuild: &Rebuild, file: &str) -> anyhow::Result<()> {
+    let action = rebuild.action();
+    if let Some(action) = action {
+        announce(action);
+    }
+    match system.apply(files, action) {
+        Ok(evaluation) => {
+            if let (Some(evaluation), Some(action)) = (evaluation, action) {
+                finish(&evaluation, action);
+            }
+            Ok(())
         }
-        Err(ApplyError::Rebuild { error, restored: false }) => Err(anyhow::Error::new(error)
-            .context(format!("the build failed, and {file} could not be restored"))),
+        Err(ApplyError::Rebuild { error, restored: true }) => Err(anyhow::Error::new(error)
+            .context(Afterword(format!("{file} was restored; nothing was changed")))),
+        Err(ApplyError::Rebuild { error, restored: false }) => Err(anyhow::Error::new(error).context(
+            Afterword(format!("{file} could not be restored; it keeps the change that failed")),
+        )),
         Err(ApplyError::Write(error)) => Err(error.into()),
     }
 }
@@ -375,39 +408,53 @@ fn report(result: Result<(), ApplyError>, file: &str) -> anyhow::Result<()> {
 fn refresh_bundle(system: &System) -> anyhow::Result<()> {
     let changed = system.write_bundle()?;
     if !changed.is_empty() {
-        println!("Updated the LightNix library in lightnix/ ({} file(s))", changed.len());
+        say!("Updated the LightNix library in lightnix/ ({} file(s))", changed.len());
     }
     Ok(())
 }
 
-fn problem(info: &PackageInfo) -> Option<String> {
+fn refusal(problems: Vec<Diagnostic>, afterword: &str) -> anyhow::Error {
+    let mut report = Report::new();
+    for problem in problems {
+        report.push(problem);
+    }
+    anyhow::Error::new(report).context(Afterword(afterword.to_owned()))
+}
+
+fn problem(info: &PackageInfo) -> Option<Diagnostic> {
     let name = &info.name;
     match info.status {
         PackageStatus::Missing => {
+            let diagnostic = Diagnostic::error(format!("`{name}` is not in nixpkgs"));
             let close = suggest::closest(name, info.siblings.iter().map(String::as_str), 3);
             Some(if close.is_empty() {
-                format!("`{name}` is not in nixpkgs")
+                diagnostic.with_help(format!("search for it at https://search.nixos.org/packages?query={name}"))
             } else {
-                format!("`{name}` is not in nixpkgs; did you mean {}?", quoted(&close))
+                diagnostic.with_help(format!("did you mean {}?", alternatives(&close)))
             })
         }
         PackageStatus::Set => {
             let examples: Vec<String> = info.children.iter().take(3).map(|c| format!("{name}.{c}")).collect();
-            Some(format!(
-                "`{name}` is a set of packages, e.g. {}",
-                quoted(&examples.iter().map(String::as_str).collect::<Vec<_>>())
-            ))
+            Some(
+                Diagnostic::error(format!("`{name}` is a set of packages, not a package")).with_help(format!(
+                    "install packages from it, e.g. {}",
+                    quoted(&examples.iter().map(String::as_str).collect::<Vec<_>>())
+                )),
+            )
         }
-        PackageStatus::Error => Some(format!(
-            "`{name}` cannot be evaluated; it may have been removed or renamed"
-        )),
+        PackageStatus::Error => Some(
+            Diagnostic::error(format!("`{name}` cannot be evaluated"))
+                .with_note("it may have been removed or renamed in this nixpkgs"),
+        ),
         PackageStatus::Package if !info.available => {
-            Some(format!("`{name}` is not available on this platform"))
+            Some(Diagnostic::error(format!("`{name}` is not available on this platform")))
         }
-        PackageStatus::Package if info.broken => Some(format!("`{name}` is marked as broken in nixpkgs")),
-        PackageStatus::Package if info.insecure => {
-            Some(format!("`{name}` has known vulnerabilities and is refused by nixpkgs"))
+        PackageStatus::Package if info.broken => {
+            Some(Diagnostic::error(format!("`{name}` is marked as broken in nixpkgs")))
         }
+        PackageStatus::Package if info.insecure => Some(Diagnostic::error(format!(
+            "`{name}` has known vulnerabilities and is refused by nixpkgs"
+        ))),
         PackageStatus::Package => None,
     }
 }
@@ -415,29 +462,29 @@ fn problem(info: &PackageInfo) -> Option<String> {
 fn print_package(info: &PackageInfo, user: Option<&str>, newly_unfree: bool) {
     let version = info.version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
     let description = info.description.as_deref().map(|d| format!(" - {d}")).unwrap_or_default();
-    println!("  + {}{version}{description}", info.name);
+    say!("  + {}{version}{description}", info.name);
     if let Some(recipe) = &info.recipe {
         print_recipe(recipe, user);
     }
     if info.unfree && newly_unfree {
-        println!("      unfree license: it will be allowed in lightnix.allowUnfree");
+        say!("      unfree license: it will be allowed in lightnix.allowUnfree");
     }
 }
 
 fn print_recipe(recipe: &RecipeInfo, user: Option<&str>) {
     match &recipe.description {
-        Some(description) => println!("      recipe `{}`: {description}", recipe.name),
-        None => println!("      recipe `{}`", recipe.name),
+        Some(description) => say!("      recipe `{}`: {description}", recipe.name),
+        None => say!("      recipe `{}`", recipe.name),
     }
     let mut settings = Vec::new();
     flatten(&recipe.set, String::new(), &mut settings);
     for (path, value) in settings {
         let path = path.replace("${user}", user.unwrap_or("<user>"));
-        println!("        {path} = {value}");
+        say!("        {path} = {value}");
     }
     match &recipe.install {
         serde_json::Value::String(target) if target != "environment.systemPackages" => {
-            println!("        installed into {target}");
+            say!("        installed into {target}");
         }
         _ => {}
     }
@@ -457,6 +504,14 @@ fn flatten(value: &serde_json::Value, prefix: String, out: &mut Vec<(String, Str
     }
 }
 
+/// `a`, `b` or `c`
+fn alternatives(names: &[&str]) -> String {
+    match names {
+        [init @ .., last] if !init.is_empty() => format!("{} or `{last}`", quoted(init)),
+        _ => quoted(names),
+    }
+}
+
 fn quoted(names: &[&str]) -> String {
     names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ")
 }
@@ -470,13 +525,13 @@ fn confirm(yes: bool) -> anyhow::Result<bool> {
     if yes || !std::io::stdin().is_terminal() {
         return Ok(true);
     }
-    print!("Proceed? [Y/n] ");
-    std::io::stdout().flush()?;
+    eprint!("Proceed? [Y/n] ");
+    std::io::stderr().flush()?;
     let mut answer = String::new();
     std::io::stdin().lock().read_line(&mut answer)?;
     let proceed = matches!(answer.trim().to_lowercase().as_str(), "" | "y" | "yes");
     if !proceed {
-        println!("Nothing was changed.");
+        say!("Nothing was changed.");
     }
     Ok(proceed)
 }

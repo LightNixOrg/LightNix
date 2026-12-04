@@ -10,11 +10,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use light_nix_core::config::{Config, ConfigError};
+use light_nix_core::diagnostic::{self, Diagnostic, Report};
+use light_nix_core::explain::{self, Problem, explain};
 use light_nix_core::lock::{self, Lock, LockError};
+use light_nix_core::nix_log::Log;
+use light_nix_core::suggest;
 use serde::Deserialize;
 
 use crate::bundle;
-use crate::nix::{Arg, Nix, NixError, nix_path_expr};
+use crate::nix::{Arg, Nix, NixError, nix_path_expr, nix_string};
 use crate::nixpkgs;
 
 pub const CONFIG_FILE: &str = "lightnix.toml";
@@ -28,6 +32,9 @@ pub enum SystemError {
     PermissionDenied(PathBuf),
     #[error("{}: {source}", path.display())]
     Config { path: PathBuf, source: ConfigError },
+    /// Problems in the configuration, located in its files.
+    #[error("{0}")]
+    Diagnosed(Report),
     #[error("{}: {source}", path.display())]
     Lock { path: PathBuf, source: LockError },
     #[error("{} is not set up for lnix; run `lnix init` first", .0.display())]
@@ -72,6 +79,15 @@ impl Action {
             Action::DryBuild | Action::Check => "dry-build",
         }
     }
+}
+
+/// A configuration that evaluated.
+#[derive(Debug)]
+pub struct Evaluation {
+    /// The system derivation.
+    pub drv_path: String,
+    /// Warnings of the evaluation (`warnings` of NixOS and the like).
+    pub warnings: Report,
 }
 
 #[derive(Debug)]
@@ -178,8 +194,13 @@ impl System {
         self.ensure_initialized()?;
         let path = self.config_path();
         let text = read(&path)?;
-        let config = Config::parse(&text).map_err(|source| SystemError::Config { path, source })?;
-        Ok((text, config))
+        match Config::parse(&text) {
+            Ok(config) => Ok((text, config)),
+            Err(ConfigError::Parse(error)) => {
+                Err(SystemError::Diagnosed(diagnostic::toml_syntax(&path, &text, &error)))
+            }
+            Err(source) => Err(SystemError::Config { path, source }),
+        }
     }
 
     pub fn read_lock(&self) -> Result<Option<Lock>, SystemError> {
@@ -223,48 +244,137 @@ impl System {
         Ok(serde_json::from_slice(&output).map_err(NixError::from)?)
     }
 
-    /// Builds the configuration. Output goes straight to the terminal.
-    pub fn rebuild(&self, action: Action) -> Result<(), SystemError> {
+    /// Evaluates the configuration without building it; errors come back
+    /// as diagnostics.
+    pub fn evaluate(&self) -> Result<Evaluation, SystemError> {
+        let nixpkgs = self.nixpkgs()?;
+        self.evaluate_with(nixpkgs.as_deref())
+    }
+
+    fn evaluate_with(&self, nixpkgs: Option<&Path>) -> Result<Evaluation, SystemError> {
+        // Syntax errors are found here, with their position, rather than by
+        // `builtins.fromTOML`.
+        let (text, _) = self.read_config()?;
         let mut command = if self.is_flake() {
-            let mut command = Command::new("nixos-rebuild");
-            command.arg(action.nixos_rebuild_arg()).arg("--flake").arg(&self.dir);
+            let mut command = Command::new("nix");
+            command
+                .args(["--extra-experimental-features", "nix-command flakes", "eval", "--raw"])
+                .arg(format!(
+                    "{}#nixosConfigurations.{}.config.system.build.toplevel.drvPath",
+                    absolute(&self.dir).display(),
+                    nix_string(&hostname()),
+                ));
             command
         } else {
-            let nixpkgs = self.nixpkgs()?;
-            let mut command = if action == Action::Check {
-                let mut command = Command::new("nix-instantiate");
-                let nixos = match &nixpkgs {
-                    Some(path) => nix_path_expr(&path.join("nixos")),
-                    None => "<nixpkgs/nixos>".to_owned(),
-                };
-                command.args(["--eval", "--expr", &format!("(import ({nixos}) {{ }}).system.drvPath")]);
-                command
-            } else {
-                let mut command = Command::new("nixos-rebuild");
-                command.arg(action.nixos_rebuild_arg());
-                command
+            let mut command = Command::new("nix-instantiate");
+            let nixos = match nixpkgs {
+                Some(path) => nix_path_expr(&path.join("nixos")),
+                None => "<nixpkgs/nixos>".to_owned(),
             };
-            if let Some(nixpkgs) = nixpkgs {
-                command.arg("-I").arg(format!("nixpkgs={}", nixpkgs.display()));
-            }
-            command
-                .arg("-I")
-                .arg(format!("nixos-config={}", self.configuration_path().display()));
+            command.args(["--eval", "--expr", &format!("(import ({nixos}) {{ }}).system.drvPath")]);
+            command.args(self.nix_path_args(nixpkgs));
             command
         };
-        let shown = shell_words(&command);
-        let status = command.status().map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                NixError::Spawn(io::Error::new(
-                    e.kind(),
-                    format!("{} not found; is this NixOS?", command.get_program().display()),
-                ))
-            } else {
-                NixError::Spawn(e)
+        command.args(["--log-format", "internal-json"]);
+        let output = command.output().map_err(NixError::spawn(&command))?;
+        let log = Log::parse(&String::from_utf8_lossy(&output.stderr));
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            return Ok(Evaluation {
+                drv_path: stdout.trim().trim_matches('"').to_owned(),
+                warnings: self.explain(&log, &[], &text),
+            });
+        }
+        // Nix stops at the first error; look for the others too.
+        let problems = self.check(nixpkgs).unwrap_or_default();
+        let mut report = self.explain(&log, &problems, &text);
+        if !report.has_errors() {
+            let mut diagnostic = Diagnostic::error(format!("`{}` failed", shell_words(&command)));
+            if !log.other.is_empty() {
+                diagnostic = diagnostic.with_note(log.other.join("\n"));
             }
-        })?;
+            report.push(diagnostic);
+        }
+        Err(SystemError::Diagnosed(report))
+    }
+
+    /// Every problem in lightnix.toml that `nix/cli/check.nix` finds.
+    /// Flakes are left out: their nixpkgs is not known here.
+    pub fn check(&self, nixpkgs: Option<&Path>) -> Result<Vec<Problem>, SystemError> {
+        if self.is_flake() {
+            return Ok(Vec::new());
+        }
+        let nix = Nix::new(nixpkgs.map(Path::to_owned), None);
+        let output = nix.eval_with(
+            &self.bundle_dir().join("cli/check.nix"),
+            &[
+                ("configuration", Arg::Path(&self.configuration_path())),
+                ("toml", Arg::Path(&self.config_path())),
+            ],
+        )?;
+        Ok(serde_json::from_slice(&output).map_err(NixError::from)?)
+    }
+
+    fn explain(&self, log: &Log, problems: &[Problem], text: &str) -> Report {
+        let toml_path = absolute(&self.config_path());
+        let read = |path: &Path| std::fs::read_to_string(path).ok();
+        let similar_packages = |name: &str| -> Vec<String> {
+            let Ok(infos) = self.query(&[name.to_owned()]) else {
+                return Vec::new();
+            };
+            let siblings = infos.first().map(|info| info.siblings.as_slice()).unwrap_or_default();
+            suggest::closest(name, siblings.iter().map(String::as_str), 3)
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        };
+        explain(
+            log,
+            problems,
+            &explain::Context {
+                toml_path: &toml_path,
+                toml_text: text,
+                read: &read,
+                similar_packages: &similar_packages,
+            },
+        )
+    }
+
+    /// `-I` options that make NixOS evaluate this configuration with
+    /// `nixpkgs`.
+    fn nix_path_args(&self, nixpkgs: Option<&Path>) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(nixpkgs) = nixpkgs {
+            args.push("-I".to_owned());
+            args.push(format!("nixpkgs={}", absolute(nixpkgs).display()));
+        }
+        args.push("-I".to_owned());
+        args.push(format!("nixos-config={}", absolute(&self.configuration_path()).display()));
+        args
+    }
+
+    /// Evaluates the configuration, then builds it with nixos-rebuild unless
+    /// `action` is [`Action::Check`]. nixos-rebuild's output goes straight to
+    /// the terminal.
+    pub fn rebuild(&self, action: Action) -> Result<Evaluation, SystemError> {
+        let nixpkgs = self.nixpkgs()?;
+        let evaluation = self.evaluate_with(nixpkgs.as_deref())?;
+        if action == Action::Check {
+            return Ok(evaluation);
+        }
+        let mut command = Command::new("nixos-rebuild");
+        command.arg(action.nixos_rebuild_arg());
+        if self.is_flake() {
+            command.arg("--flake").arg(absolute(&self.dir));
+        } else {
+            command.args(self.nix_path_args(nixpkgs.as_deref()));
+        }
+        // stdout stays free for machine-readable output of the caller.
+        command.stdout(std::process::Stdio::from(io::stderr()));
+        let shown = shell_words(&command);
+        let status = command.status().map_err(NixError::spawn(&command))?;
         if status.success() {
-            Ok(())
+            Ok(evaluation)
         } else {
             Err(SystemError::Rebuild { command: shown })
         }
@@ -272,7 +382,11 @@ impl System {
 
     /// Writes `files`, then rebuilds with `action`; if the rebuild fails, the
     /// files are restored to what they were.
-    pub fn apply(&self, files: &[(PathBuf, String)], action: Option<Action>) -> Result<(), ApplyError> {
+    pub fn apply(
+        &self,
+        files: &[(PathBuf, String)],
+        action: Option<Action>,
+    ) -> Result<Option<Evaluation>, ApplyError> {
         let mut originals = Vec::new();
         for (path, contents) in files {
             let original = match std::fs::read_to_string(path) {
@@ -287,10 +401,10 @@ impl System {
             originals.push((path.clone(), original));
         }
         let Some(action) = action else {
-            return Ok(());
+            return Ok(None);
         };
         match self.rebuild(action) {
-            Ok(()) => Ok(()),
+            Ok(evaluation) => Ok(Some(evaluation)),
             Err(error) => {
                 let restored = restore(&originals);
                 Err(ApplyError::Rebuild { error, restored })
@@ -325,6 +439,18 @@ fn shell_words(command: &Command) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// The host name, which picks the configuration of a flake like
+/// nixos-rebuild does.
+fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|name| name.trim().to_owned())
+        .unwrap_or_default()
 }
 
 fn restore(originals: &[(PathBuf, Option<String>)]) -> bool {
