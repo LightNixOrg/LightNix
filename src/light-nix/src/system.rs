@@ -15,7 +15,7 @@ use light_nix_core::explain::{self, Problem, explain};
 use light_nix_core::lock::{self, Lock, LockError};
 use light_nix_core::nix_log::Log;
 use light_nix_core::suggest;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::bundle;
 use crate::nix::{Arg, Nix, NixError, nix_path_expr, nix_string};
@@ -136,7 +136,7 @@ pub enum PackageStatus {
     Error,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecipeInfo {
     pub name: String,
@@ -231,12 +231,21 @@ impl System {
         bundle::write(&dir).map_err(|e| SystemError::io(&dir, e))
     }
 
+    /// What lnix knows about packages. Without `lnix init`, with the
+    /// library of this lnix and without the recipes of lightnix.toml.
     pub fn query(&self, names: &[String]) -> Result<Vec<PackageInfo>, SystemError> {
-        self.ensure_initialized()?;
         let nix = Nix::new(self.nixpkgs()?, None);
-        let entry = self.bundle_dir().join("cli/packages.nix");
+        let scratch;
+        let (bundle, config) = if self.is_initialized() {
+            (self.bundle_dir(), self.config_path())
+        } else {
+            scratch = crate::nix::materialize(bundle::FILES).map_err(NixError::from)?;
+            let config = scratch.path().join(CONFIG_FILE);
+            std::fs::write(&config, "").map_err(NixError::from)?;
+            (scratch.path().to_owned(), config)
+        };
+        let entry = bundle.join("cli/packages.nix");
         let names = serde_json::to_string(names).expect("strings serialize");
-        let config = self.config_path();
         let output = nix.eval_with(
             &entry,
             &[("toml", Arg::Path(&config)), ("names", Arg::Str(&names))],

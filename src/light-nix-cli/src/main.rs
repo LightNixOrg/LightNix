@@ -16,6 +16,7 @@ use light_nix_core::schema::stats::Stats;
 #[macro_use]
 mod render;
 mod manage;
+mod search;
 
 #[derive(Parser)]
 #[command(name = "lnix", version, about = "LightNix")]
@@ -108,6 +109,21 @@ enum Command {
         rebuild: manage::Rebuild,
         #[arg(short, long)]
         yes: bool,
+    },
+    /// Search the packages of the nixpkgs the configuration is built with,
+    /// e.g. `lnix search image editor`
+    Search {
+        /// Words that must all appear in a package's name or description
+        #[arg(required = true)]
+        terms: Vec<String>,
+        /// Show at most this many packages (0: all)
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+        /// Print the packages as a JSON array
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        target: manage::Target,
     },
     /// Option schema tooling
     #[command(subcommand)]
@@ -226,6 +242,17 @@ fn run(command: Command) -> anyhow::Result<()> {
             rebuild,
             yes,
         } => manage::update(target, channel, rebuild, yes),
+        Command::Search {
+            terms,
+            limit,
+            json,
+            target,
+        } => search::search(search::SearchArgs {
+            target,
+            terms,
+            limit,
+            json,
+        }),
         Command::Schema(command) => schema(command),
         Command::Recipe(command) => recipe(command),
     }

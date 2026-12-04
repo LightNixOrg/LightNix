@@ -30,7 +30,7 @@ pub struct Target {
 }
 
 impl Target {
-    fn system(&self) -> System {
+    pub(crate) fn system(&self) -> System {
         System {
             dir: self.dir.clone(),
             nixpkgs_override: self.nixpkgs.clone(),
@@ -490,7 +490,7 @@ fn print_recipe(recipe: &RecipeInfo, user: Option<&str>) {
     }
 }
 
-fn flatten(value: &serde_json::Value, prefix: String, out: &mut Vec<(String, String)>) {
+pub(crate) fn flatten(value: &serde_json::Value, prefix: String, out: &mut Vec<(String, String)>) {
     match value {
         serde_json::Value::Object(map) if !map.is_empty() => {
             for (key, value) in map {

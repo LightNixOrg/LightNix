@@ -222,6 +222,7 @@ dependencies = [
  "light-nix-core",
  "serde",
  "serde_json",
+ "yansi",
 ]
 
 [[package]]

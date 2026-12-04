@@ -7,4 +7,5 @@ pub mod nix_imports;
 pub mod nix_log;
 pub mod recipe;
 pub mod schema;
+pub mod search;
 pub mod suggest;

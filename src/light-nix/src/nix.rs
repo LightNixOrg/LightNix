@@ -134,23 +134,52 @@ impl Nix {
         I: Serialize + Clone + Send + Sync,
         O: DeserializeOwned + Send,
     {
+        self.eval_pooled(entry, arg, items, jobs, jobs)
+    }
+
+    /// [`Nix::eval_batched`] with `batches` batches, more than `jobs` when
+    /// each process should hold less in memory. Items are dealt out in
+    /// turn, so neighbouring items land in different batches.
+    pub fn eval_pooled<I, O>(
+        &self,
+        entry: &Path,
+        arg: &str,
+        items: &[I],
+        batches: usize,
+        jobs: usize,
+    ) -> Vec<(I, Result<O, String>)>
+    where
+        I: Serialize + Clone + Send + Sync,
+        O: DeserializeOwned + Send,
+    {
         if items.is_empty() {
             return Vec::new();
         }
-        let jobs = jobs.clamp(1, items.len());
-        let chunks: Vec<Vec<I>> = (0..jobs)
-            .map(|i| items.iter().skip(i).step_by(jobs).cloned().collect())
+        let batches = batches.clamp(1, items.len());
+        let chunks: Vec<Vec<I>> = (0..batches)
+            .map(|i| items.iter().skip(i).step_by(batches).cloned().collect())
             .collect();
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = chunks
-                .iter()
-                .map(|chunk| scope.spawn(|| self.eval_bisecting(entry, arg, chunk)))
+        let next = AtomicUsize::new(0);
+        let mut results: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..jobs.clamp(1, batches))
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut done = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(chunk) = chunks.get(i) else { break done };
+                            done.push((i, self.eval_bisecting(entry, arg, chunk)));
+                        }
+                    })
+                })
                 .collect();
             handles
                 .into_iter()
                 .flat_map(|handle| handle.join().expect("evaluation thread panicked"))
                 .collect()
-        })
+        });
+        results.sort_by_key(|(i, _)| *i);
+        results.into_iter().flat_map(|(_, r)| r).collect()
     }
 
     fn eval_bisecting<I, O>(&self, entry: &Path, arg: &str, items: &[I]) -> Vec<(I, Result<O, String>)>
