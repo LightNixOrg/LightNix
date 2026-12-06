@@ -1,10 +1,12 @@
-# Applies recipes to `lightnix.packages`.
+# Installs `lightnix.packages` of NixOS or home-manager (`scope`, see
+# ./scopes.nix), applying recipes.
 #
 # The module system collects definitions by attribute name before any option
 # value is known, so the shape of `config` here must not depend on `config`.
 # Every available recipe therefore contributes a definition guarded by
 # `mkIf`; which packages it applies to is decided inside the option values.
 {
+  scope,
   userRecipes ? { },
 }:
 {
@@ -12,6 +14,7 @@
   options,
   lib,
   pkgs,
+  lightnixVersions,
   ...
 }:
 let
@@ -25,11 +28,11 @@ let
     ;
 
   cfg = config.lightnix;
-  decode = import ../lib/decode.nix { inherit lib; };
-  recipeLib = import ../lib/recipes.nix { inherit lib; };
+  inherit ((import ./scopes.nix).${scope}) defaultInstall recipeDir;
+  decode = import ./decode.nix { inherit lib; };
+  recipeLib = import ./recipes.nix { inherit lib defaultInstall; };
 
   readToml = file: builtins.fromTOML (builtins.readFile file);
-  recipeDir = ../recipes/nixos;
 
   table = recipeLib.table [
     (readToml (recipeDir + "/generated.toml"))
@@ -38,8 +41,16 @@ let
   ];
 
   usable = lib.filterAttrs (_: recipeLib.available options) table;
-  findUsable = recipeLib.find usable;
-  findAny = recipeLib.find table;
+  # A package pinned at a version (`nodejs@22`) has the recipe of its name,
+  # if the recipe installs that package rather than one of its own.
+  recipeOf =
+    find: name:
+    let
+      recipe = find (builtins.head (splitString "@" name));
+    in
+    if recipe != null && lib.hasInfix "@" name && !recipeLib.keepsVersion recipe then null else recipe;
+  findUsable = recipeOf (recipeLib.find usable);
+  findAny = recipeOf (recipeLib.find table);
 
   # lnix matches the messages thrown here to point at the package in
   # lightnix.toml (light-nix-core explain.rs); keep the wording in step.
@@ -70,11 +81,12 @@ let
 
   packagesOf = recipeName: map (e: e.name) (filter (e: e.resolved != null && e.resolved.name == recipeName) entries);
 
-  installTarget = e: if e.resolved == null then "environment.systemPackages" else e.resolved.install;
+  installTarget = e: if e.resolved == null then defaultInstall else e.resolved.install;
 
   packageCtx = decode.context {
     inherit pkgs;
     baseDir = recipeDir;
+    versions = lightnixVersions;
     path = [
       "lightnix"
       "packages"
@@ -84,7 +96,7 @@ let
   installs =
     let
       targets = lib.unique (
-        [ "environment.systemPackages" ] ++ filter isString (map (r: r.install) (builtins.attrValues usable))
+        [ defaultInstall ] ++ filter isString (map (r: r.install) (builtins.attrValues usable))
       );
     in
     map (
@@ -113,7 +125,9 @@ let
     package:
     let
       user =
-        if cfg.primaryUser != null then
+        if scope == "home" then
+          config.home.username
+        else if cfg.primaryUser != null then
           cfg.primaryUser
         else
           throw "lightnix: installing `${package}` needs `lightnix.primaryUser` to be set";
@@ -146,6 +160,7 @@ let
       ctx = decode.context {
         inherit pkgs;
         baseDir = recipeDir;
+        versions = lightnixVersions;
         wrap = priority;
       };
     in

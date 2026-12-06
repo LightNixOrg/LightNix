@@ -25,9 +25,36 @@ pub struct Context<'a> {
     pub read: &'a dyn Fn(&Path) -> Option<String>,
     /// nixpkgs attributes close to a missing one, for did-you-mean hints.
     pub similar_packages: &'a dyn Fn(&str) -> Vec<String>,
-    /// Whether the options are those of NixOS rather than of a project's
-    /// development shell.
-    pub nixos: bool,
+    /// Whose options lightnix.toml sets.
+    pub options: Options,
+}
+
+/// The options lightnix.toml sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Options {
+    Nixos,
+    HomeManager,
+    /// Those of a project's development shell: few enough to list.
+    Shell,
+}
+
+impl Options {
+    fn not_an_option(self) -> &'static str {
+        match self {
+            Options::Nixos => "not a NixOS option",
+            Options::HomeManager => "not a home-manager option",
+            Options::Shell => "not an option of the shell",
+        }
+    }
+
+    /// Where to look for an option named `name`.
+    fn search(self, name: &str) -> Option<String> {
+        match self {
+            Options::Nixos => Some(format!("https://search.nixos.org/options?query={name}")),
+            Options::HomeManager => Some(format!("https://home-manager-options.extranix.com/?query={name}")),
+            Options::Shell => None,
+        }
+    }
 }
 
 /// A problem in lightnix.toml found by `nix/cli/check.nix`.
@@ -129,6 +156,8 @@ struct Definition {
 impl Explainer<'_> {
     fn warning(&mut self, message: &Message) {
         let text = message.raw.strip_prefix("trace: ").unwrap_or(&message.raw);
+        // home-manager traces its warnings as `warning: ...`.
+        let text = text.strip_prefix("warning: ").unwrap_or(text);
         self.report.push(Diagnostic::warning(requote(text)));
     }
 
@@ -187,8 +216,8 @@ impl Explainer<'_> {
                 let diagnostic = Diagnostic::error(format!("the option `{shown}` does not exist"));
                 let diagnostic = if !close.is_empty() {
                     diagnostic.with_help(format!("did you mean {}?", backticked(&close)))
-                } else if self.cx.nixos {
-                    diagnostic.with_help(format!("search the options at https://search.nixos.org/options?query={name}"))
+                } else if let Some(search) = self.cx.options.search(name) {
+                    diagnostic.with_help(format!("search the options at {search}"))
                 } else {
                     let options: Vec<String> = siblings
                         .iter()
@@ -271,11 +300,7 @@ impl Explainer<'_> {
     }
 
     fn not_an_option(&self) -> String {
-        if self.cx.nixos {
-            "not a NixOS option".to_owned()
-        } else {
-            "not an option of the shell".to_owned()
-        }
+        self.cx.options.not_an_option().to_owned()
     }
 
     fn no_such_option(&mut self, option: &str, raw: &str) -> Diagnostic {
@@ -293,9 +318,10 @@ impl Explainer<'_> {
         match suggestions.as_slice() {
             [] => {
                 let name = shown.rsplit('.').next().unwrap_or(&shown);
-                diagnostic.with_help(format!(
-                    "search the options at https://search.nixos.org/options?query={name}"
-                ))
+                match self.cx.options.search(name) {
+                    Some(search) => diagnostic.with_help(format!("search the options at {search}")),
+                    None => diagnostic,
+                }
             }
             [one] => diagnostic.with_help(format!("did you mean `{one}`?")),
             many => diagnostic.with_help(format!("did you mean one of {}?", backticked(many))),
@@ -443,6 +469,25 @@ impl Explainer<'_> {
             let similar = (self.cx.similar_packages)(attribute);
             if !similar.is_empty() {
                 diagnostic = diagnostic.with_help(format!("did you mean {}?", backticked(&similar)));
+            }
+            return Some(diagnostic);
+        }
+        // nix/lib/versions.nix
+        if text.contains("`lnix rebuild` pins it") {
+            let [option, spec, ..] = names.as_slice() else {
+                return None;
+            };
+            let rest = text.split_once(&format!("`{spec}` ")).map_or("", |(_, rest)| rest);
+            let (what, help) = rest.split_once("; ").unwrap_or((rest, ""));
+            let mut diagnostic = Diagnostic::error(format!("`{spec}` {what}"));
+            if let Some(location) = self.locate(&parse_option_path(option), Some(spec))
+                && let Some(span) = location.value_or_key()
+            {
+                diagnostic = diagnostic.with_label(self.cx.toml_path, span, "this version");
+                self.add_toml_source();
+            }
+            if !help.is_empty() {
+                diagnostic = diagnostic.with_help(help.trim().to_owned());
             }
             return Some(diagnostic);
         }
@@ -803,6 +848,7 @@ packages = [
   "firefox",
   { name = "steam", recipe = "nope" },
   "docker",
+  "nodejs@20.15.1",
 ]
 
 [networking]
@@ -848,7 +894,7 @@ extraGroups = ["x"]
                 toml_text: TOML,
                 read: &read,
                 similar_packages: &similar,
-                nixos: true,
+                options: Options::Nixos,
             },
         )
     }
@@ -976,6 +1022,13 @@ extraGroups = ["x"]
 
         let report = explain_raw("lightnix: installing `docker` needs `lightnix.primaryUser` to be set");
         assert_eq!(labelled(&report), [("\"docker\"", "its recipe sets things up for a user")]);
+
+        let report = explain_raw(
+            "lightnix: `lightnix.packages.*`: `nodejs@20.15.1` is not pinned in lnix.lock; `lnix rebuild` pins it",
+        );
+        assert_eq!(labelled(&report), [("\"nodejs@20.15.1\"", "this version")]);
+        assert_eq!(report.diagnostics[0].message, "`nodejs@20.15.1` is not pinned in lnix.lock");
+        assert_eq!(report.diagnostics[0].help, ["`lnix rebuild` pins it"]);
     }
 
     #[test]

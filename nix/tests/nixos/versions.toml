@@ -1,0 +1,15 @@
+system.stateVersion = "26.05"
+boot.isContainer = true
+
+[lightnix]
+packages = ["hello@2", "wireshark@4"]
+primaryUser = "alice"
+
+[users.users.alice]
+isNormalUser = true
+
+# A module that installs a package of its own would drop the version.
+[lightnix.recipes.hello-module]
+match = ["hello"]
+install = false
+set.programs.git.enable = true

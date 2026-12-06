@@ -5,7 +5,7 @@
 {
   nixpkgs ? <nixpkgs>,
   system ? builtins.currentSystem,
-  # "nixos", or "project" for the development shell of a project
+  # "nixos", "home" or "project"; see ../lib/scopes.nix
   scope ? "nixos",
   toml,
   # JSON list of attribute paths
@@ -29,16 +29,16 @@ let
   inherit (pkgs) lib;
 
   readToml = file: builtins.fromTOML (builtins.readFile file);
-  recipeLib = import ../lib/recipes.nix { inherit lib; };
-  # Recipes are NixOS settings; projects have none.
+  inherit ((import ../lib/scopes.nix).${scope}) defaultInstall recipeDir;
+  recipeLib = import ../lib/recipes.nix { inherit lib defaultInstall; };
   findRecipe =
-    if scope == "project" then
+    if recipeDir == null then
       (_: null)
     else
       recipeLib.find (
         recipeLib.table [
-          (readToml ../recipes/nixos/generated.toml)
-          (readToml ../recipes/nixos/curated.toml)
+          (readToml (recipeDir + "/generated.toml"))
+          (readToml (recipeDir + "/curated.toml"))
           ((readToml toml).lightnix.recipes or { })
         ]
       );
@@ -96,7 +96,8 @@ let
           suggest
           unfree
           ;
-        needsUser = recipeLib.needsUser recipe;
+        # home-manager's recipes are for home.username.
+        needsUser = scope != "home" && recipeLib.needsUser recipe;
       };
 
   info =

@@ -14,7 +14,7 @@ let
   source =
     if nixpkgs != null then
       nixpkgs
-    else if lock != null then
+    else if lock != null && readToml lock ? nixpkgs then
       builtins.fetchTarball { inherit ((readToml lock).nixpkgs) url sha256; }
     else
       <nixpkgs>;
@@ -47,6 +47,10 @@ let
       }
     else
       pkgs;
+  versions = import ../lib/versions.nix {
+    inherit lib lock;
+    pkgs = imported;
+  };
 
   tomlModule = file: {
     _file = file;
@@ -58,6 +62,7 @@ let
         in
         {
           config = decode.decodeConfig (decode.context {
+            inherit versions;
             pkgs = imported;
             baseDir = dirOf file;
           }) options (readToml file);
@@ -70,7 +75,12 @@ lib.evalModules {
   modules = [
     ./options.nix
     ./module.nix
-    { _module.args.pkgs = imported; }
+    {
+      _module.args = {
+        pkgs = imported;
+        lightnixVersions = versions;
+      };
+    }
   ]
   ++ map tomlModule files
   ++ modules;

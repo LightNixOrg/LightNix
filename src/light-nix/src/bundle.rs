@@ -1,5 +1,6 @@
 //! The Nix library that lnix copies next to lightnix.toml: `lightnix/` of
-//! a NixOS configuration (`/etc/nixos/lightnix/`) and `.lightnix/` of a
+//! a NixOS configuration (`/etc/nixos/lightnix/`) or a home-manager
+//! configuration (`~/.config/home-manager/lightnix/`), and `.lightnix/` of a
 //! project. The configuration then builds without lnix, and always with the
 //! library of the lnix that last wrote it.
 
@@ -31,14 +32,41 @@ pub const FILES: &[(&str, &str)] = files! {
     "default.nix" => "entry.nix",
     "cli/check.nix" => "cli/check.nix",
     "cli/packages.nix" => "cli/packages.nix",
+    "cli/versions.nix" => "cli/versions.nix",
     "lib/decode.nix" => "lib/decode.nix",
     "lib/hints.toml" => "lib/hints.toml",
+    "lib/install.nix" => "lib/install.nix",
+    "lib/options.nix" => "lib/options.nix",
     "lib/recipes.nix" => "lib/recipes.nix",
+    "lib/scopes.nix" => "lib/scopes.nix",
+    "lib/toml.nix" => "lib/toml.nix",
+    "lib/versions.nix" => "lib/versions.nix",
     "nixos/default.nix" => "nixos/default.nix",
-    "nixos/module.nix" => "nixos/module.nix",
     "nixos/options.nix" => "nixos/options.nix",
     "recipes/nixos/curated.toml" => "recipes/nixos/curated.toml",
     "recipes/nixos/generated.toml" => "recipes/nixos/generated.toml",
+};
+
+/// The library of a home-manager configuration.
+pub const HOME_FILES: &[(&str, &str)] = files! {
+    "default.nix" => "home.nix",
+    "cli/check.nix" => "cli/check.nix",
+    "cli/packages.nix" => "cli/packages.nix",
+    "cli/versions.nix" => "cli/versions.nix",
+    "home/default.nix" => "home/default.nix",
+    "home/eval.nix" => "home/eval.nix",
+    "home/modules.nix" => "home/modules.nix",
+    "home/options.nix" => "home/options.nix",
+    "lib/decode.nix" => "lib/decode.nix",
+    "lib/hints.toml" => "lib/hints.toml",
+    "lib/install.nix" => "lib/install.nix",
+    "lib/options.nix" => "lib/options.nix",
+    "lib/recipes.nix" => "lib/recipes.nix",
+    "lib/scopes.nix" => "lib/scopes.nix",
+    "lib/toml.nix" => "lib/toml.nix",
+    "lib/versions.nix" => "lib/versions.nix",
+    "recipes/home/curated.toml" => "recipes/home/curated.toml",
+    "recipes/home/generated.toml" => "recipes/home/generated.toml",
 };
 
 /// The library of a project: its development shell, without NixOS.
@@ -46,9 +74,12 @@ pub const PROJECT_FILES: &[(&str, &str)] = files! {
     "default.nix" => "project.nix",
     "cli/check.nix" => "cli/check.nix",
     "cli/packages.nix" => "cli/packages.nix",
+    "cli/versions.nix" => "cli/versions.nix",
     "lib/decode.nix" => "lib/decode.nix",
     "lib/hints.toml" => "lib/hints.toml",
     "lib/recipes.nix" => "lib/recipes.nix",
+    "lib/scopes.nix" => "lib/scopes.nix",
+    "lib/versions.nix" => "lib/versions.nix",
     "project/eval.nix" => "project/eval.nix",
     "project/module.nix" => "project/module.nix",
     "project/options.nix" => "project/options.nix",
@@ -67,6 +98,18 @@ import ./.lightnix {
   toml = ./lightnix.toml;
   lock = if builtins.pathExists ./lnix.lock then ./lnix.lock else null;
   inherit nixpkgs pkgs;
+}
+";
+
+/// Written by `lnix init --user` unless there is a home.nix, which then gets
+/// `./lightnix` added to its imports.
+pub const HOME_NIX: &str = "\
+# Your home-manager configuration. LightNix settings are in lightnix.toml;
+# write here what TOML cannot express. `lnix rebuild --user` builds it with
+# the nixpkgs and home-manager pinned in lnix.lock (or flake.lock).
+{ config, pkgs, ... }:
+{
+  imports = [ ./lightnix ];
 }
 ";
 

@@ -5,7 +5,8 @@
 #   matchRegex = ["nerd-fonts\\..*"]       POSIX ERE, whole attribute path
 #   install    = "fonts.packages"          option the package is added to;
 #                                          false when `set` installs it already
-#                                          (default: environment.systemPackages)
+#                                          (default: `defaultInstall`, e.g.
+#                                          environment.systemPackages)
 #   set.programs.steam.enable = true       option definitions, in lightnix TOML;
 #                                          "${package}" and "${user}" are
 #                                          substituted below option names
@@ -15,7 +16,10 @@
 #
 # Tables are layered (generated < curated < user); a later layer replaces a
 # recipe of the same name and wins when several recipes match a package.
-{ lib }:
+{
+  lib,
+  defaultInstall ? "environment.systemPackages",
+}:
 let
   inherit (builtins) match;
   inherit (lib)
@@ -30,7 +34,7 @@ let
     description = recipe.description or null;
     match = recipe.match or [ ];
     matchRegex = recipe.matchRegex or [ ];
-    install = recipe.install or "environment.systemPackages";
+    install = recipe.install or defaultInstall;
     set = recipe.set or { };
     unfree = recipe.unfree or [ ];
     suggest = recipe.suggest or [ ];
@@ -62,6 +66,12 @@ rec {
     in
     setDeclared options recipe.set
     && (recipe.install == false || declared (lib.splitString "." recipe.install));
+
+  # Whether `recipe` installs the very package it is given, as a package at a
+  # version must be: it puts it somewhere or sets it as `${package}`, rather
+  # than enabling a module that installs its own (light-nix-cli manage.rs).
+  keepsVersion =
+    recipe: recipe.install != false || lib.hasInfix "\${package}" (builtins.toJSON recipe.set);
 
   # Whether installing a package with `recipe` needs `lightnix.primaryUser`.
   needsUser = recipe: lib.hasInfix "\${user}" (builtins.toJSON recipe.set);

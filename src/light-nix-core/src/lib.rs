@@ -10,3 +10,4 @@ pub mod recipe;
 pub mod schema;
 pub mod search;
 pub mod suggest;
+pub mod version;

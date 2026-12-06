@@ -21,10 +21,13 @@
 {
   nixpkgs ? <nixpkgs>,
   system ? builtins.currentSystem,
-  # "nixos", or "project" for the development shell of a project
+  # "nixos", "home" (home-manager) or "project" (the development shell of
+  # a project); see ../lib/scopes.nix
   scope ? "nixos",
-  # configuration.nix, for options declared by its imports (NixOS)
+  # configuration.nix or home.nix, for options declared by its imports
   configuration ? null,
+  # home-manager source tree (home)
+  homeManager ? null,
   toml,
 }:
 let
@@ -49,6 +52,14 @@ let
         files = [ toml ];
         modules = [ noCheck ];
       }
+    else if scope == "home" then
+      import ../home/modules.nix {
+        inherit homeManager pkgs;
+        modules = [
+          configuration
+          noCheck
+        ];
+      }
     else
       import (nixpkgs + "/nixos/lib/eval-config.nix") {
         inherit system;
@@ -72,8 +83,9 @@ let
     };
   };
 
+  inherit ((import ../lib/scopes.nix).${scope}) defaultInstall recipeDir;
   decode = import ../lib/decode.nix { inherit lib; };
-  recipeLib = import ../lib/recipes.nix { inherit lib; };
+  recipeLib = import ../lib/recipes.nix { inherit lib defaultInstall; };
   readToml = file: builtins.fromTOML (builtins.readFile file);
   settings = readToml toml;
 
@@ -114,7 +126,12 @@ let
         else
           [ ];
     in
-    if resolve attrPath != null then [ ] else problem "package" path { inherit name siblings; };
+    # Packages pinned at a version (`nodejs@22`) are lnix's to check, against
+    # lnix.lock.
+    if lib.hasInfix "@" name || resolve attrPath != null then
+      [ ]
+    else
+      problem "package" path { inherit name siblings; };
 
   # Definitions `value` for the options in `options`; names that are not
   # options are problems unless the options take free-form settings.
@@ -275,23 +292,28 @@ let
     );
 
   # lightnix.packages: names must exist, recipes must apply.
-  # Recipes are NixOS settings; projects have none.
   table =
-    if scope == "project" then
+    if recipeDir == null then
       { }
     else
       recipeLib.table [
-        (readToml ../recipes/nixos/generated.toml)
-        (readToml ../recipes/nixos/curated.toml)
+        (readToml (recipeDir + "/generated.toml"))
+        (readToml (recipeDir + "/curated.toml"))
         (settings.lightnix.recipes or { })
       ];
   usable = lib.filterAttrs (_: recipeLib.available options) table;
   findUsable = recipeLib.find usable;
+  # Recipes of home-manager are for home.username, which is always set.
   primaryUser =
     let
       r = tryEval (eval.config.lightnix.primaryUser or null);
     in
-    if r.success then r.value else "unknown";
+    if scope == "home" then
+      "home"
+    else if r.success then
+      r.value
+    else
+      "unknown";
 
   checkPackageEntry =
     i: entry:
@@ -309,7 +331,11 @@ let
         else if explicit != null then
           usable.${explicit} or null
         else
-          findUsable name;
+          let
+            found = findUsable (builtins.head (lib.splitString "@" name));
+          in
+          # As ../lib/install.nix chooses for a package at a version.
+          if found != null && lib.hasInfix "@" name && !recipeLib.keepsVersion found then null else found;
     in
     if !isString name then
       [ ]

@@ -11,7 +11,7 @@ use light_nix_core::suggest;
 use serde::Serialize;
 use yansi::{Color, Paint as _, Style};
 
-use crate::manage::{Target, flatten};
+use crate::manage::{Target, flatten, is_default_install};
 use crate::render;
 
 pub struct SearchArgs {
@@ -23,7 +23,7 @@ pub struct SearchArgs {
 }
 
 pub fn search(args: SearchArgs) -> anyhow::Result<()> {
-    let system = args.target.system();
+    let system = args.target.system()?;
     let index = load_index(&system)?;
 
     let found = search::search(&index.packages, &args.terms);
@@ -197,7 +197,7 @@ fn recipe_line(recipe: &RecipeInfo) -> String {
         format!("recipe: {description}")
     } else if !settings.is_empty() {
         format!("recipe: {}", settings.join(", "))
-    } else if let Some(target) = recipe.install.as_str().filter(|t| *t != "environment.systemPackages") {
+    } else if let Some(target) = recipe.install.as_str().filter(|_| !is_default_install(&recipe.install)) {
         format!("recipe: installed into {target}")
     } else if !recipe.suggest.is_empty() {
         format!("related settings: {}", recipe.suggest.join(", "))

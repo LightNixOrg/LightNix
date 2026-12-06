@@ -1,6 +1,6 @@
-//! The nixpkgs a flake is locked to, read from its `flake.lock`, so that lnix
-//! searches, checks and describes the configuration with the nixpkgs it is
-//! built with.
+//! The nixpkgs (and home-manager) a flake is locked to, read from its
+//! `flake.lock`, so that lnix searches, checks and describes the
+//! configuration with the sources it is built with.
 
 use std::collections::HashMap;
 
@@ -12,14 +12,17 @@ pub const FILE_NAME: &str = "flake.lock";
 /// The input lnix takes for nixpkgs.
 pub const NIXPKGS: &str = "nixpkgs";
 
+/// The input lnix takes for home-manager.
+pub const HOME_MANAGER: &str = "home-manager";
+
 #[derive(Debug, thiserror::Error)]
 pub enum FlakeLockError {
     #[error(transparent)]
     Parse(#[from] serde_json::Error),
     #[error("flake.lock version {0} is not supported by this lnix")]
     Version(u32),
-    #[error("the flake has no `{NIXPKGS}` input")]
-    NoNixpkgs,
+    #[error("the flake has no `{0}` input")]
+    NoInput(String),
     #[error("flake.lock is inconsistent: {0}")]
     Broken(String),
 }
@@ -132,16 +135,23 @@ impl Locked {
 
 /// The locked `nixpkgs` input of the flake whose `flake.lock` is `source`.
 pub fn nixpkgs(source: &str) -> Result<Locked, FlakeLockError> {
+    input(source, NIXPKGS)
+}
+
+/// The locked input `name` of the flake whose `flake.lock` is `source`.
+pub fn input(source: &str, name: &str) -> Result<Locked, FlakeLockError> {
     let lock: FlakeLock = serde_json::from_str(source)?;
     if !(5..=7).contains(&lock.version) {
         return Err(FlakeLockError::Version(lock.version));
     }
-    let node = lock.input(&lock.root, NIXPKGS, 0)?.ok_or(FlakeLockError::NoNixpkgs)?;
+    let node = lock
+        .input(&lock.root, name, 0)?
+        .ok_or_else(|| FlakeLockError::NoInput(name.to_owned()))?;
     let node = &lock.nodes[&node];
     let attrs = node
         .locked
         .clone()
-        .ok_or_else(|| FlakeLockError::Broken(format!("`{NIXPKGS}` is not locked")))?;
+        .ok_or_else(|| FlakeLockError::Broken(format!("`{name}` is not locked")))?;
     let reference = node
         .original
         .as_ref()
@@ -222,6 +232,13 @@ mod tests {
     }
 
     #[test]
+    fn finds_other_inputs() {
+        let locked = input(LOCK, HOME_MANAGER).unwrap();
+        assert_eq!(locked.rev(), Some("1111"));
+        assert!(matches!(input(LOCK, "nix-darwin"), Err(FlakeLockError::NoInput(name)) if name == "nix-darwin"));
+    }
+
+    #[test]
     fn follows_inputs() {
         // nixpkgs follows home-manager's nixpkgs, which follows... the root's
         // home-manager node here, to keep the test small.
@@ -258,7 +275,7 @@ mod tests {
     #[test]
     fn reports_missing_and_cyclic_inputs() {
         let no_nixpkgs = r#"{ "nodes": { "root": {} }, "root": "root", "version": 7 }"#;
-        assert!(matches!(nixpkgs(no_nixpkgs), Err(FlakeLockError::NoNixpkgs)));
+        assert!(matches!(nixpkgs(no_nixpkgs), Err(FlakeLockError::NoInput(_))));
         let cyclic =
             r#"{ "nodes": { "root": { "inputs": { "nixpkgs": ["nixpkgs"] } } }, "root": "root", "version": 7 }"#;
         assert!(matches!(nixpkgs(cyclic), Err(FlakeLockError::Broken(_))));

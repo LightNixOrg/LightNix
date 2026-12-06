@@ -1,0 +1,20 @@
+# Packages pinned at versions in the nixpkgs under test, for both suites;
+# their series match any release of recent years, except ripgrep's: it has
+# moved past 1.x since it was pinned.
+version = 1
+
+[packages."hello@2"]
+version = "2"
+attr = "hello"
+
+[packages."wireshark@4"]
+version = "4"
+attr = "wireshark"
+
+[packages."git@2"]
+version = "2"
+attr = "git"
+
+[packages."ripgrep@1"]
+version = "1"
+attr = "ripgrep"

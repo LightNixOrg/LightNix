@@ -8,12 +8,17 @@
 let
   lib = import (nixpkgs + "/lib");
 
-  eval =
-    toml:
+  evalWith =
+    lock: toml:
     import (nixpkgs + "/nixos/lib/eval-config.nix") {
       inherit system;
-      modules = [ (import ../../nixos { inherit toml; }) ];
+      modules = [ (import ../../nixos { inherit toml lock; }) ];
     };
+  eval = evalWith null;
+  versions = (evalWith ../versions.lock ./versions.toml).config;
+  evaluates =
+    toml:
+    (builtins.tryEval (evalWith ../versions.lock toml).config.system.build.toplevel.drvPath).success;
 
   basic = eval ./basic.toml;
 
@@ -76,6 +81,18 @@ check "steam recipe enables programs.steam" b.programs.steam.enable
   b.nixpkgs.config.allowUnfreePredicate basic.pkgs.steam-unwrapped
   && !(b.nixpkgs.config.allowUnfreePredicate basic.pkgs.vscode)
 )
+++ check "packages at versions are installed" (
+  lib.elem basic.pkgs.hello versions.environment.systemPackages
+)
+++ check "packages at versions skip recipes that install a package of their own" (
+  !versions.programs.git.enable
+)
+++ check "packages at versions have the recipe of their name" (
+  versions.programs.wireshark.enable && versions.programs.wireshark.package == basic.pkgs.wireshark
+)
+++ check "a system with packages at versions builds" (evaluates ./versions.toml)
+++ check "packages at versions must be in lnix.lock" (!evaluates ./unpinned.toml)
+++ check "packages at versions must still be that version" (!evaluates ./drifted.toml)
 ++ check "no lightnix warnings" (lightnixWarnings basic.config == [ ])
 ++ check "the system builds" ((builtins.tryEval b.system.build.toplevel.drvPath).success)
 ++ check "explicit settings win over recipes" (!o.programs.steam.enable)

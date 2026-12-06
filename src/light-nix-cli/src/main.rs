@@ -31,14 +31,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Set up a NixOS configuration directory (/etc/nixos) for LightNix, or
-    /// with `--project` a development shell in the working directory
+    /// Set up a NixOS configuration directory (/etc/nixos) for LightNix,
+    /// with `--user` your home-manager configuration, or with `--project` a
+    /// development shell in the working directory
     Init {
         #[command(flatten)]
         target: manage::Target,
         /// Set up a development shell for the project in the working
         /// directory (or --dir) instead
-        #[arg(long, conflicts_with = "user")]
+        #[arg(long, conflicts_with_all = ["user", "primary_user"])]
         project: bool,
         /// Pin the latest revision of this channel (e.g. nixos-unstable)
         /// instead of the nixpkgs the system uses today
@@ -48,14 +49,17 @@ enum Command {
         #[arg(long)]
         rev: Option<String>,
         /// The main user of the machine (default: the user running sudo)
-        #[arg(long)]
-        user: Option<String>,
+        #[arg(long, conflicts_with = "user")]
+        primary_user: Option<String>,
         /// Do not ask for confirmation
         #[arg(short, long)]
         yes: bool,
     },
     /// Install packages: add them to lightnix.toml and rebuild
     Install {
+        /// Attribute paths in nixpkgs, optionally at a version: `nodejs@22`
+        /// is the newest 22.x, `nodejs@20.15.1` that release, from an older
+        /// nixpkgs if need be (found with nixhub.io, pinned in lnix.lock)
         #[arg(required = true)]
         packages: Vec<String>,
         #[command(flatten)]
@@ -67,6 +71,7 @@ enum Command {
     },
     /// Remove packages from lightnix.toml and rebuild
     Remove {
+        /// `nodejs` removes `nodejs@22` too
         #[arg(required = true)]
         packages: Vec<String>,
         #[command(flatten)]
@@ -96,15 +101,17 @@ enum Command {
         #[command(flatten)]
         rebuild: manage::Rebuild,
     },
-    /// Build the configuration with the pinned nixpkgs; for a project, build
-    /// the packages of its shell
+    /// Build the configuration with the pinned nixpkgs; `switch` activates a
+    /// home-manager configuration, and for a project the packages of its
+    /// shell are built
     Rebuild {
         #[arg(value_enum, default_value_t = manage::ActionArg::Switch)]
         action: manage::ActionArg,
         #[command(flatten)]
         target: manage::Target,
     },
-    /// Move the pinned nixpkgs to the latest revision of its channel and rebuild
+    /// Move the pinned nixpkgs to the latest revision of its channel, and the
+    /// packages at a version to the newest within it (`nodejs@22`), and rebuild
     Update {
         /// Follow this channel from now on
         #[arg(long)]
@@ -154,7 +161,8 @@ enum Command {
 
 #[derive(Subcommand)]
 enum RecipeCommand {
-    /// Generate recipes from a schema IR (nix/recipes/nixos/generated.toml)
+    /// Generate recipes from a schema IR (nix/recipes/<scope>/generated.toml);
+    /// those of home-manager only suggest modules
     Generate {
         ir: PathBuf,
         #[arg(short, long)]
@@ -183,15 +191,20 @@ enum SchemaCommand {
         #[command(flatten)]
         target: manage::Target,
     },
-    /// Extract the NixOS option schema IR from nixpkgs
+    /// Extract the option schema IR of NixOS (or home-manager) from nixpkgs
     Extract {
+        #[arg(long, value_enum, default_value_t = ExtractScope::Nixos)]
+        scope: ExtractScope,
         /// nixpkgs source tree (defaults to <nixpkgs>)
         #[arg(long)]
         nixpkgs: Option<PathBuf>,
+        /// home-manager source tree (defaults to <home-manager>)
+        #[arg(long)]
+        home_manager: Option<PathBuf>,
         #[arg(long)]
         system: Option<String>,
-        /// Include the options declared by this configuration.nix's imports
-        /// (it must import the LightNix library)
+        /// Include the options declared by this configuration.nix's (or
+        /// home.nix's) imports (it must import the LightNix library)
         #[arg(long)]
         configuration: Option<PathBuf>,
         /// Parallel evaluations (each uses ~0.7 GB of memory)
@@ -215,6 +228,12 @@ enum SchemaCommand {
     },
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ExtractScope {
+    Nixos,
+    Home,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     render::set_format(cli.message_format);
@@ -234,14 +253,14 @@ fn run(command: Command) -> anyhow::Result<()> {
             project,
             channel,
             rev,
-            user,
+            primary_user,
             yes,
         } => manage::init(manage::InitArgs {
             target,
             project,
             channel,
             rev,
-            user,
+            primary_user,
             yes,
         }),
         Command::Install {
@@ -295,7 +314,9 @@ fn schema(command: SchemaCommand) -> anyhow::Result<()> {
     match command {
         SchemaCommand::Write { target } => manage::schema(target),
         SchemaCommand::Extract {
+            scope,
             nixpkgs,
+            home_manager,
             system,
             configuration,
             jobs,
@@ -305,12 +326,16 @@ fn schema(command: SchemaCommand) -> anyhow::Result<()> {
                 nixpkgs,
                 system,
                 configuration,
+                home_manager,
                 ..Extractor::default()
             };
             if let Some(jobs) = jobs {
                 extractor.jobs = jobs;
             }
-            let extraction = extractor.extract_nixos()?;
+            let extraction = match scope {
+                ExtractScope::Nixos => extractor.extract_nixos()?,
+                ExtractScope::Home => extractor.extract_home()?,
+            };
             let report = &extraction.report;
             eprintln!(
                 "options: {}, deferred resolved: {} in {} round(s), failed: {}, left: {}, nix calls: {}",
@@ -359,6 +384,22 @@ fn recipe(command: RecipeCommand) -> anyhow::Result<()> {
         } => {
             let document = read_ir(&ir)?;
             let candidates = recipe::candidates(&document);
+            let meta = |key: &str| document.meta.get(key).and_then(|v| v.as_str()).unwrap_or("unknown");
+            if meta("scope") == "home" {
+                // home-manager's modules write the programs' configuration
+                // files, which may be there already: suggestions only.
+                let recipes = recipe::suggestions(&candidates);
+                eprintln!("{} suggestion-only recipe(s)", recipes.len());
+                let header = format!(
+                    "Generated by `lnix recipe generate` from home-manager {} and nixpkgs {} ({}).\n\
+                     Do not edit: curated.toml takes precedence over this file.",
+                    meta("homeManagerRelease"),
+                    meta("nixpkgsVersion"),
+                    meta("nixpkgsRevision"),
+                );
+                return std::fs::write(&output, recipe::to_toml(&recipes, &header))
+                    .with_context(|| format!("writing {}", output.display()));
+            }
             let verified = if no_verify {
                 None
             } else {
@@ -387,7 +428,6 @@ fn recipe(command: RecipeCommand) -> anyhow::Result<()> {
                 recipes.len(),
                 recipes.len() - applied - rejected,
             );
-            let meta = |key: &str| document.meta.get(key).and_then(|v| v.as_str()).unwrap_or("unknown");
             let header = format!(
                 "Generated by `lnix recipe generate` from nixpkgs {} ({}).\n\
                  Do not edit: curated.toml takes precedence over this file.",

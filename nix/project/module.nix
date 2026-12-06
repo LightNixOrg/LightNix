@@ -3,6 +3,7 @@
   config,
   lib,
   pkgs,
+  lightnixVersions,
   ...
 }:
 let
@@ -12,6 +13,7 @@ let
   packageCtx = decode.context {
     inherit pkgs;
     baseDir = ./.;
+    versions = lightnixVersions;
     path = [
       "lightnix"
       "packages"

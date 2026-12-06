@@ -1,5 +1,6 @@
-//! Commands that manage a NixOS configuration or the development shell of a
-//! project: init, install, remove, set, unset, rebuild, update and shell.
+//! Commands that manage a NixOS configuration, a home-manager configuration
+//! or the development shell of a project: init, install, remove, set, unset,
+//! rebuild, update and shell.
 
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -9,16 +10,18 @@ use anyhow::{Context as _, bail};
 use clap::{Args, ValueEnum};
 use light_nix::nix::Nix;
 use light_nix::nixpkgs;
+use light_nix::versions::{Pinned, Pinner, Refresh};
 use light_nix::system::{
     self, Action, ApplyError, Evaluation, PackageInfo, PackageStatus, RecipeInfo, Scope, System, SystemError,
 };
 use light_nix_core::config::{self, Config, LIGHTNIX};
 use light_nix_core::diagnostic::{Diagnostic, Report};
 use light_nix_core::flake_lock::{self, Locked};
-use light_nix_core::lock::Lock;
+use light_nix_core::lock::{self, Lock, Pin};
 use light_nix_core::nix_imports::{self, ImportPatch};
 use light_nix_core::search::{self, Package};
 use light_nix_core::suggest;
+use light_nix_core::version::{self, Spec};
 
 use crate::render::{self, Afterword};
 
@@ -34,6 +37,9 @@ pub struct Target {
     /// The NixOS configuration in /etc/nixos, even inside a project
     #[arg(long)]
     system: bool,
+    /// Your home-manager configuration (~/.config/home-manager)
+    #[arg(long, conflicts_with_all = ["dir", "system"])]
+    user: bool,
     /// Evaluate with this nixpkgs instead of the one pinned in lnix.lock or
     /// flake.lock
     #[arg(long)]
@@ -41,10 +47,14 @@ pub struct Target {
 }
 
 impl Target {
-    pub(crate) fn system(&self) -> System {
-        let mut system = System::new(self.dir());
+    pub(crate) fn system(&self) -> anyhow::Result<System> {
+        let mut system = if self.user {
+            System::with_scope(Scope::Home, home_dir()?)
+        } else {
+            System::new(self.dir())
+        };
         system.nixpkgs_override = self.nixpkgs.clone();
-        system
+        Ok(system)
     }
 
     /// Projects are worked on as their owner; with sudo, lnix is about the
@@ -61,6 +71,15 @@ impl Target {
         }
         PathBuf::from(NIXOS_DIR)
     }
+}
+
+/// The user's home-manager configuration directory. Activating it as root
+/// would set up root's home instead, so sudo is refused.
+fn home_dir() -> anyhow::Result<PathBuf> {
+    if sudo_user().is_some() {
+        bail!("`--user` is about your own home-manager configuration; run lnix without sudo");
+    }
+    system::home_manager_dir().context("neither $XDG_CONFIG_HOME nor $HOME is set")
 }
 
 /// The nearest directory with a lightnix.toml, from `dir` up.
@@ -128,13 +147,16 @@ pub struct InitArgs {
     pub project: bool,
     pub channel: Option<String>,
     pub rev: Option<String>,
-    pub user: Option<String>,
+    pub primary_user: Option<String>,
     pub yes: bool,
 }
 
 pub fn init(args: InitArgs) -> anyhow::Result<()> {
     if args.project {
         return init_project(args);
+    }
+    if args.target.user {
+        return init_home(args);
     }
     let mut system = System::new(args.target.dir.clone().unwrap_or_else(|| PathBuf::from(NIXOS_DIR)));
     system.nixpkgs_override = args.target.nixpkgs.clone();
@@ -155,7 +177,7 @@ pub fn init(args: InitArgs) -> anyhow::Result<()> {
         None
     };
     let lock_exists = system.lock_path().is_file();
-    let user = args.user.or_else(sudo_user);
+    let user = args.primary_user.or_else(sudo_user);
     let import = format!("./{}", light_nix::bundle::DIR_NAME);
     let patch = nix_imports::add_import(&system::read(&configuration)?, &import);
 
@@ -230,11 +252,8 @@ fn init_project(args: InitArgs) -> anyhow::Result<()> {
     if System::new(&dir).configuration_path().is_file() {
         bail!("{} is a NixOS configuration; `lnix init` sets it up", dir.display());
     }
-    let system = System {
-        dir,
-        scope: Scope::Project,
-        nixpkgs_override: args.target.nixpkgs.clone(),
-    };
+    let mut system = System::with_scope(Scope::Project, dir);
+    system.nixpkgs_override = args.target.nixpkgs.clone();
     let config_exists = system.config_path().is_file();
     let directive = if config_exists {
         config::add_schema_directive(&system::read(&system.config_path())?, &system.schema_reference())
@@ -302,11 +321,164 @@ fn init_project(args: InitArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `lnix init --user`: the user's home-manager configuration.
+fn init_home(args: InitArgs) -> anyhow::Result<()> {
+    let mut system = System::with_scope(Scope::Home, home_dir()?);
+    system.nixpkgs_override = args.target.nixpkgs.clone();
+    let dir = system.dir.clone();
+    if dir.join(system::CONFIGURATION_NIX).is_file() || dir.join(light_nix::bundle::PROJECT_DIR_NAME).is_dir() {
+        bail!("{} is not a home-manager configuration", dir.display());
+    }
+    let configuration = system.configuration_path();
+    let home_nix = configuration.is_file().then(|| system::read(&configuration)).transpose()?;
+    let import = format!("./{}", light_nix::bundle::DIR_NAME);
+    let patch = home_nix.as_deref().map(|text| nix_imports::add_import(text, &import));
+    // An existing home.nix says who it is for already.
+    let names_user = home_nix.as_deref().is_some_and(|text| text.contains("stateVersion"));
+    let config_exists = system.config_path().is_file();
+    let directive = if config_exists {
+        config::add_schema_directive(&system::read(&system.config_path())?, &system.schema_reference())
+    } else {
+        None
+    };
+    let lock = if system.is_flake() { None } else { system.read_lock()? };
+
+    say!("lnix will set up your home-manager configuration in {}:", dir.display());
+    if directive.is_some() {
+        say!("  lightnix.toml   keep the existing file; add a #:schema line for editors");
+    } else if config_exists {
+        say!("  lightnix.toml   keep the existing file");
+    } else {
+        say!("  lightnix.toml   create it for your settings");
+    }
+    say!("  lightnix/       write the LightNix Nix library, and the option schema");
+    say!("                  editors (taplo, tombi) use to check lightnix.toml");
+    match &patch {
+        None => say!("  home.nix        create it; it imports {import}"),
+        Some(ImportPatch::Present) => say!("  home.nix        imports {import} already"),
+        Some(ImportPatch::Patched(_)) => say!("  home.nix        add {import} to imports"),
+        Some(ImportPatch::NoImports) => say!("  home.nix        no imports list found; you add {import} yourself"),
+    }
+    if system.is_flake() {
+        say!("  lnix.lock       not used: {}", flake_nixpkgs(&system)?);
+        say!("                  {}", flake_home_manager(&system)?);
+    } else {
+        match &lock {
+            Some(lock) if lock.home_manager.is_some() => say!("  lnix.lock       keep the pinned nixpkgs and home-manager"),
+            Some(_) => say!("  lnix.lock       keep the pinned nixpkgs; pin home-manager"),
+            None => say!("  lnix.lock       pin nixpkgs and home-manager (downloads them once)"),
+        }
+    }
+    if !confirm(args.yes)? {
+        return Ok(());
+    }
+
+    // Everything that can fail slowly happens before any file is written.
+    let nix = Nix::new(None, None);
+    let lock = match lock {
+        _ if system.is_flake() => None,
+        Some(lock) if lock.home_manager.is_some() => Some(lock),
+        lock => {
+            let mut lock = match lock {
+                Some(lock) => lock,
+                None => Lock::new(pin_nixpkgs(args.target.nixpkgs.as_deref(), args.rev, args.channel)?),
+            };
+            let Some(pinned) = &lock.nixpkgs else {
+                bail!("{} pins no nixpkgs", system.lock_path().display());
+            };
+            lock.home_manager = Some(pin_home_manager(&nix, pinned)?);
+            Some(lock)
+        }
+    };
+    let new_config = if config_exists {
+        None
+    } else {
+        let user = if names_user {
+            None
+        } else {
+            let username = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).ok();
+            let home = std::env::var("HOME").ok();
+            let release = match &lock {
+                Some(lock) => {
+                    let pin = lock.home_manager.as_ref().expect("pinned above");
+                    nixpkgs::home_manager_release(&nix, &nixpkgs::realise(&nix, pin)?)?
+                }
+                None => match system.home_manager()? {
+                    Some(path) => nixpkgs::home_manager_release(&nix, &path)?,
+                    None => nixpkgs::installed(&nix, system.nixpkgs()?.as_deref())?.release,
+                },
+            };
+            username.zip(home).map(|(username, home)| (username, home, release))
+        };
+        let user = user.as_ref().map(|(username, home_directory, state_version)| system::HomeUser {
+            username,
+            home_directory,
+            state_version,
+        });
+        Some(system::initial_home_config(user.as_ref()))
+    };
+
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    if let Some(text) = &new_config {
+        system::write_atomic(&system.config_path(), text)?;
+    } else if let Some(text) = &directive {
+        system::write_atomic(&system.config_path(), text)?;
+    }
+    system.write_bundle()?;
+    if let Some(lock) = &lock {
+        system::write_atomic(&system.lock_path(), &lock.to_toml())?;
+    }
+    match &patch {
+        None => system::write_atomic(&configuration, light_nix::bundle::HOME_NIX)?,
+        Some(ImportPatch::Patched(text)) => system::write_atomic(&configuration, text)?,
+        Some(_) => {}
+    }
+    write_schema(&system);
+
+    say!("\nDone. Next:");
+    if patch == Some(ImportPatch::NoImports) {
+        say!("  - add `imports = [ {import} ];` to {}", configuration.display());
+    }
+    if system.is_flake() {
+        say!("  - `homeConfigurations.\"<you>\"` in flake.nix needs `modules = [ ./home.nix ];`");
+        say!("  - `git add lightnix.toml lightnix home.nix` (flakes only see tracked files)");
+    } else if home_nix.is_some() {
+        say!("  - `home-manager switch` would build it with the nixpkgs of NIX_PATH; use lnix instead");
+    }
+    say!("  - `lnix rebuild --user` to build and activate it");
+    say!("  - `lnix install --user <package>` to install packages");
+    Ok(())
+}
+
+/// The latest home-manager of the release branch of `nixpkgs`'s channel.
+fn pin_home_manager(nix: &Nix, nixpkgs: &Pin) -> anyhow::Result<Pin> {
+    let channel = match &nixpkgs.channel {
+        Some(channel) => channel.clone(),
+        // A revision without a channel: the channel of its release.
+        None => nixpkgs::installed(nix, Some(&nixpkgs::realise(nix, nixpkgs)?))?.channel(),
+    };
+    let Some(branch) = lock::home_manager_branch(&channel) else {
+        bail!("there is no home-manager branch for the nixpkgs channel `{channel}`");
+    };
+    say!("Downloading home-manager ({branch})...");
+    Ok(nixpkgs::pin_home_manager(nix, &branch)?)
+}
+
 /// What a flake's nixpkgs is locked to, for `init`.
 fn flake_nixpkgs(system: &System) -> anyhow::Result<String> {
     Ok(match system.read_flake_lock()? {
         Some(locked) => format!("nixpkgs is the flake's input, locked in flake.lock ({})", describe(&locked)),
         None => "nixpkgs is the flake's input (flake.lock does not exist yet)".to_owned(),
+    })
+}
+
+/// What a flake's home-manager is locked to, for `init`.
+fn flake_home_manager(system: &System) -> anyhow::Result<String> {
+    let input = flake_lock::HOME_MANAGER;
+    Ok(match system.read_flake_input(input) {
+        Ok(Some(locked)) => format!("home-manager is the flake's `{input}` input ({})", describe(&locked)),
+        Ok(None) => format!("home-manager is the flake's `{input}` input"),
+        Err(error) => format!("home-manager is the flake's `{input}` input, but: {error}"),
     })
 }
 
@@ -348,31 +520,54 @@ fn pin_nixpkgs(
 }
 
 pub fn install(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: bool) -> anyhow::Result<()> {
-    let system = target.system();
+    let system = target.system()?;
     let (_, mut config) = system.read_config()?;
     announce_project(&system);
     let listed = config.packages()?;
-    let mut names = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    // Entries the new ones take the place of: `nodejs` for `nodejs@22`.
+    let mut replaced: Vec<String> = Vec::new();
     for name in packages.iter().map(|p| p.strip_prefix("pkgs.").unwrap_or(p)) {
+        if let Some(problem) = Spec::problem(name) {
+            bail!("`{name}`: {problem}; write a package with a version as `nodejs@22` or `nodejs@20.15.1`");
+        }
         if listed.iter().any(|p| p.name == name) {
             say!("{name} is installed already");
-        } else if !names.iter().any(|n| n == name) {
-            names.push(name.to_owned());
+            continue;
         }
+        if let Some(other) = names.iter().find(|n| version::base(n) == version::base(name)) {
+            bail!("`{other}` and `{name}` are the same package; install one of them");
+        }
+        for entry in listed.iter().filter(|p| version::base(&p.name) == version::base(name)) {
+            replaced.push(entry.name.clone());
+        }
+        names.push(name.to_owned());
     }
     if names.is_empty() {
         return Ok(());
     }
 
-    let infos = system.query(&names)?;
+    // A package at a version may be one this nixpkgs no longer has; what it
+    // has of the name gives the description and the recipe.
+    let bases: Vec<String> = names.iter().map(|n| version::base(n).to_owned()).collect();
+    let mut infos = system.query(&bases)?;
+    // As nix/lib/install.nix chooses: a recipe that enables a module which
+    // installs a package of its own would drop the version.
+    for (name, info) in names.iter().zip(infos.iter_mut()) {
+        if name.contains('@') && info.recipe.as_ref().is_some_and(|r| !keeps_version(r)) {
+            info.recipe = None;
+        }
+    }
+    let plain = |info: &&PackageInfo| names.contains(&info.name);
     // Missing names get offers from the package index, if it can be had.
     let index = infos
         .iter()
+        .filter(plain)
         .any(|i| i.status == PackageStatus::Missing)
         .then(|| crate::search::load_index(&system).ok())
         .flatten();
     let packages = index.as_ref().map(|i| i.packages.as_slice());
-    let problems: Vec<Diagnostic> = infos.iter().filter_map(|i| problem(i, packages)).collect();
+    let problems: Vec<Diagnostic> = infos.iter().filter(plain).filter_map(|i| problem(i, packages)).collect();
     if !problems.is_empty() {
         return Err(refusal(problems, "nothing was installed"));
     }
@@ -392,19 +587,11 @@ pub fn install(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: boo
     };
     let user = new_user.as_deref().or(config.primary_user()).map(str::to_owned);
 
-    say!("Installing:");
-    for info in &infos {
-        print_package(info, user.as_deref(), !unfree.allows(&info.name));
+    for name in &replaced {
+        config.remove_package(name)?;
     }
-    if let Some(user) = &new_user {
-        say!("Setting lightnix.primaryUser = \"{user}\" (used by the recipes above)");
-    }
-    if !confirm(yes)? {
-        return Ok(());
-    }
-
-    for info in &infos {
-        config.add_package(&info.name)?;
+    for (name, info) in names.iter().zip(&infos) {
+        config.add_package(name)?;
         if info.unfree {
             config.add_unfree(&info.name)?;
         }
@@ -412,7 +599,32 @@ pub fn install(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: boo
     if let Some(user) = &new_user {
         config.set(&[LIGHTNIX, "primaryUser"], user.as_str().into())?;
     }
-    apply(&system, &config, &rebuild)?;
+    // Versions are found (and their nixpkgs downloaded) before asking.
+    let (lock, pinned) = pin_versions(&system, &config, None, None, Refresh::Stale)
+        .map_err(|e| e.context(Afterword("nothing was installed".to_owned())))?;
+
+    say!("Installing:");
+    for (name, info) in names.iter().zip(&infos) {
+        match pinned.iter().find(|p| &p.spec == name) {
+            Some(pinned) => {
+                let mut info = info.clone();
+                info.name = name.clone();
+                info.version = Some(format!("{} ({})", pinned.version, pinned.from));
+                print_package(&info, user.as_deref(), !unfree.allows(version::base(name)));
+            }
+            None => print_package(info, user.as_deref(), !unfree.allows(name)),
+        }
+    }
+    for name in &replaced {
+        say!("  - {name} (replaced)");
+    }
+    if let Some(user) = &new_user {
+        say!("Setting lightnix.primaryUser = \"{user}\" (used by the recipes above)");
+    }
+    if !confirm(yes)? {
+        return Ok(());
+    }
+    apply_with_lock(&system, &config, lock, &rebuild)?;
 
     let suggestions: Vec<&String> = infos
         .iter()
@@ -420,7 +632,14 @@ pub fn install(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: boo
         .flat_map(|r| &r.suggest)
         .collect();
     if !suggestions.is_empty() {
-        say!("\nRelated settings you may want (`lnix set <option> true`):");
+        if system.scope == Scope::Home {
+            say!(
+                "\nhome-manager modules for them, which also manage their configuration files \
+                 (`lnix set --user <option> true`):"
+            );
+        } else {
+            say!("\nRelated settings you may want (`lnix set <option> true`):");
+        }
         for option in suggestions {
             say!("  {option}");
         }
@@ -432,16 +651,24 @@ pub fn install(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: boo
 }
 
 pub fn remove(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: bool) -> anyhow::Result<()> {
-    let system = target.system();
+    let system = target.system()?;
     let (_, mut config) = system.read_config()?;
     announce_project(&system);
     let listed = config.packages()?;
-    let names: Vec<&str> = packages.iter().map(|p| p.strip_prefix("pkgs.").unwrap_or(p)).collect();
-    let missing: Vec<&str> = names
-        .iter()
-        .copied()
-        .filter(|n| !listed.iter().any(|p| p.name == *n))
-        .collect();
+    let requested: Vec<&str> = packages.iter().map(|p| p.strip_prefix("pkgs.").unwrap_or(p)).collect();
+    // `nodejs` removes `nodejs@22` too.
+    let matching = |n: &str| -> Vec<String> {
+        let exact: Vec<String> = listed.iter().filter(|p| p.name == n).map(|p| p.name.clone()).collect();
+        if !exact.is_empty() || n.contains('@') {
+            return exact;
+        }
+        listed
+            .iter()
+            .filter(|p| version::base(&p.name) == n)
+            .map(|p| p.name.clone())
+            .collect()
+    };
+    let missing: Vec<&str> = requested.iter().copied().filter(|n| matching(n).is_empty()).collect();
     if !missing.is_empty() {
         let listed: Vec<&str> = listed.iter().map(|p| p.name.as_str()).collect();
         let problems = missing
@@ -456,6 +683,12 @@ pub fn remove(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: bool
             .collect();
         return Err(refusal(problems, "nothing was removed"));
     }
+    let mut names: Vec<String> = Vec::new();
+    for name in requested.iter().flat_map(|n| matching(n)) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
 
     say!("Removing:");
     for name in &names {
@@ -466,13 +699,15 @@ pub fn remove(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: bool
     }
     for name in &names {
         config.remove_package(name)?;
-        config.remove_unfree(name)?;
+        if !config.packages()?.iter().any(|p| version::base(&p.name) == version::base(name)) {
+            config.remove_unfree(version::base(name))?;
+        }
     }
     apply(&system, &config, &rebuild)
 }
 
 pub fn set(target: Target, option: &str, value: &str, rebuild: Rebuild) -> anyhow::Result<()> {
-    let system = target.system();
+    let system = target.system()?;
     let (_, mut config) = system.read_config()?;
     announce_project(&system);
     let path = config::parse_path(option)?;
@@ -484,7 +719,7 @@ pub fn set(target: Target, option: &str, value: &str, rebuild: Rebuild) -> anyho
 }
 
 pub fn unset(target: Target, option: &str, rebuild: Rebuild) -> anyhow::Result<()> {
-    let system = target.system();
+    let system = target.system()?;
     let (_, mut config) = system.read_config()?;
     announce_project(&system);
     let path = config::parse_path(option)?;
@@ -496,13 +731,15 @@ pub fn unset(target: Target, option: &str, rebuild: Rebuild) -> anyhow::Result<(
 }
 
 pub fn rebuild(target: Target, action: ActionArg) -> anyhow::Result<()> {
-    let system = target.system();
+    let system = target.system()?;
     if !system.is_initialized() {
         return Err(SystemError::NotInitialized(system.dir).into());
     }
     announce_project(&system);
     refresh_bundle(&system)?;
     let action = action.into();
+    system.supports(action)?;
+    sync_versions(&system)?;
     announce(&system, action);
     let evaluation = system.rebuild(action)?;
     finish(&system, &evaluation, action);
@@ -514,6 +751,8 @@ fn announce(system: &System, action: Action) {
     match (action, system.scope) {
         (Action::Check, _) => {}
         (_, Scope::Nixos) => say!("Building it with nixos-rebuild:"),
+        (Action::Switch, Scope::Home) => say!("Building and activating it with home-manager:"),
+        (_, Scope::Home) => say!("Building it:"),
         (_, Scope::Project) => say!("Building the packages of the shell:"),
     }
 }
@@ -529,7 +768,7 @@ fn finish(system: &System, evaluation: &Evaluation, action: Action) {
 }
 
 pub fn update(target: Target, channel: Option<String>, rebuild: Rebuild, yes: bool) -> anyhow::Result<()> {
-    let system = target.system();
+    let system = target.system()?;
     announce_project(&system);
     if system.is_flake() {
         if channel.is_some() {
@@ -537,42 +776,107 @@ pub fn update(target: Target, channel: Option<String>, rebuild: Rebuild, yes: bo
         }
         return update_flake(&system, &rebuild, yes);
     }
+    let (_, config) = system.read_config()?;
     let Some(lock) = system.read_lock()? else {
         return Err(SystemError::NotInitialized(system.dir).into());
     };
-    let Some(channel) = channel.or_else(|| lock.nixpkgs.channel.clone()) else {
+    let Some(pinned) = &lock.nixpkgs else {
+        bail!("{} pins no nixpkgs", system.lock_path().display());
+    };
+    let Some(channel) = channel.or_else(|| pinned.channel.clone()) else {
         bail!("lnix.lock does not name a channel to follow; pass --channel");
     };
-    let rev = nixpkgs::channel_rev(&Nix::new(None, None), &channel)?;
-    if rev == lock.nixpkgs.rev && Some(&channel) == lock.nixpkgs.channel.as_ref() {
-        say!("nixpkgs is up to date ({channel} {})", lock.nixpkgs.short_rev());
-        return Ok(());
+    let nix = Nix::new(None, None);
+    let rev = nixpkgs::channel_rev(&nix, &channel)?;
+    let nixpkgs_current = rev == pinned.rev && Some(&channel) == pinned.channel.as_ref();
+    // home-manager follows the release branch of the channel.
+    let home_manager = match &lock.home_manager {
+        Some(current) if system.scope == Scope::Home => {
+            let Some(branch) = lock::home_manager_branch(&channel) else {
+                bail!("there is no home-manager branch for the nixpkgs channel `{channel}`");
+            };
+            say!("Checking home-manager ({branch})...");
+            let latest = nixpkgs::pin_home_manager(&nix, &branch)?;
+            Some((current, latest, branch))
+        }
+        _ => None,
+    };
+    let home_manager_current = home_manager.as_ref().is_none_or(|(current, latest, _)| current.rev == latest.rev);
+    if nixpkgs_current && home_manager_current {
+        say!("nixpkgs is up to date ({channel} {})", pinned.short_rev());
+        if let Some((current, _, branch)) = &home_manager {
+            say!("home-manager is up to date ({branch} {})", current.short_rev());
+        }
+        // Packages at versions may have newer ones within their series.
+        let (file, changed) = pin_versions(&system, &config, None, None, Refresh::All)?;
+        let Some(file) = file.filter(|_| !changed.is_empty()) else {
+            if !version_specs(&config)?.is_empty() {
+                say!("The packages pinned at versions are up to date");
+            }
+            return Ok(());
+        };
+        report_pinned(&changed);
+        if !confirm(yes)? {
+            return Ok(());
+        }
+        refresh_bundle(&system)?;
+        return apply_files(&system, &[file], &rebuild, "lnix.lock");
     }
-    say!("nixpkgs: {} -> {} ({channel})", lock.nixpkgs.short_rev(), &rev[..12]);
+    if !nixpkgs_current {
+        say!("nixpkgs: {} -> {} ({channel})", pinned.short_rev(), &rev[..12]);
+    }
+    if let Some((current, latest, branch)) = &home_manager
+        && !home_manager_current
+    {
+        say!("home-manager: {} -> {} ({branch})", current.short_rev(), latest.short_rev());
+    }
     if !confirm(yes)? {
         return Ok(());
     }
-    say!("Downloading nixpkgs; this can take a while...");
-    let updated = Lock::new(nixpkgs::pin(&rev, Some(channel))?);
+    let mut updated = lock.clone();
+    if !nixpkgs_current {
+        say!("Downloading nixpkgs; this can take a while...");
+        updated.nixpkgs = Some(nixpkgs::pin(&rev, Some(channel))?);
+    }
+    if let Some((_, latest, _)) = home_manager {
+        updated.home_manager = Some(latest);
+    }
+    let tree = match &updated.nixpkgs {
+        Some(pin) => Some(nixpkgs::realise(&nix, pin)?),
+        None => None,
+    };
+    let (file, changed) = pin_versions(&system, &config, Some(updated.clone()), tree, Refresh::All)?;
+    report_pinned(&changed);
+    let file = file.unwrap_or_else(|| (system.lock_path(), updated.to_toml()));
     refresh_bundle(&system)?;
-    apply_files(&system, &[(system.lock_path(), updated.to_toml())], &rebuild, "lnix.lock")?;
+    apply_files(&system, &[file], &rebuild, "lnix.lock")?;
     write_schema(&system);
     Ok(())
 }
 
-/// `lnix update` of a flake: its `nixpkgs` input, with `nix flake update`.
-/// flake.lock is put back until the update is confirmed and built, so that a
-/// failed build leaves it as it was.
+/// `lnix update` of a flake: its `nixpkgs` input (and `home-manager`), with
+/// `nix flake update`, and the packages pinned at versions in lnix.lock.
+/// flake.lock is put back until the update is confirmed and built, so that
+/// a failed build leaves it as it was.
 fn update_flake(system: &System, rebuild: &Rebuild, yes: bool) -> anyhow::Result<()> {
+    let (_, config) = system.read_config()?;
     let path = system.flake_lock_path();
     let original = std::fs::read_to_string(&path).ok();
-    let before = system.read_flake_lock()?;
+    let mut inputs = vec![flake_lock::NIXPKGS];
+    if system.scope == Scope::Home && system.read_flake_input(flake_lock::HOME_MANAGER).is_ok_and(|i| i.is_some()) {
+        inputs.push(flake_lock::HOME_MANAGER);
+    }
+    let before: Vec<Option<Locked>> = inputs
+        .iter()
+        .map(|input| system.read_flake_input(input))
+        .collect::<Result<_, _>>()?;
 
-    say!("Updating the `{}` input of the flake...", flake_lock::NIXPKGS);
+    let shown: Vec<String> = inputs.iter().map(|input| format!("`{input}`")).collect();
+    say!("Updating the {} input(s) of the flake...", shown.join(" and "));
     let mut command = Command::new("nix");
     command
         .args(["--extra-experimental-features", "nix-command flakes", "flake", "update"])
-        .arg(flake_lock::NIXPKGS)
+        .args(&inputs)
         .arg("--flake")
         .arg(std::path::absolute(&system.dir)?);
     command.stdout(std::process::Stdio::from(std::io::stderr()));
@@ -586,30 +890,64 @@ fn update_flake(system: &System, rebuild: &Rebuild, yes: bool) -> anyhow::Result
         bail!("{} could not be put back as it was; it holds the update now", path.display());
     }
     if !status.success() {
-        bail!("`nix flake update {}` failed", flake_lock::NIXPKGS);
+        bail!("`nix flake update {}` failed", inputs.join(" "));
     }
     let Some(updated) = updated else {
         bail!("`nix flake update` did not write {}", path.display());
     };
-    let after = flake_lock::nixpkgs(&updated).with_context(|| format!("reading the updated {}", path.display()))?;
-    if before.as_ref().is_some_and(|b| b.same_contents(&after)) {
-        say!("nixpkgs is up to date ({})", describe(&after));
+    let mut changed = false;
+    let mut lines = Vec::new();
+    for (input, before) in inputs.iter().zip(&before) {
+        let after =
+            flake_lock::input(&updated, input).with_context(|| format!("reading the updated {}", path.display()))?;
+        if before.as_ref().is_some_and(|b| b.same_contents(&after)) {
+            lines.push(format!("{input} is up to date ({})", describe(&after)));
+        } else {
+            changed = true;
+            let from = before.as_ref().map_or_else(|| "unlocked".to_owned(), describe);
+            lines.push(format!("{input}: {from} -> {}", describe(&after)));
+        }
+    }
+    for line in &lines {
+        say!("{line}");
+    }
+    // Packages at versions, looked for again in the updated nixpkgs.
+    let mut files = Vec::new();
+    if !version_specs(&config)?.is_empty() {
+        let locked = flake_lock::nixpkgs(&updated).with_context(|| format!("reading the updated {}", path.display()))?;
+        let tree = nixpkgs::realise_locked(&Nix::new(None, None), &locked)?;
+        let (file, pinned) = pin_versions(system, &config, None, Some(tree), Refresh::All)?;
+        if pinned.is_empty() {
+            say!("The packages pinned at versions are up to date");
+        }
+        report_pinned(&pinned);
+        files.extend(file);
+    }
+    if changed {
+        files.insert(0, (path, updated));
+    }
+    if files.is_empty() {
         return Ok(());
     }
-    let from = before.as_ref().map_or_else(|| "unlocked".to_owned(), describe);
-    say!("nixpkgs: {from} -> {}", describe(&after));
     if !confirm(yes)? {
         return Ok(());
     }
+    let label = match files.len() {
+        2 => "flake.lock and lnix.lock",
+        _ if changed => "flake.lock",
+        _ => "lnix.lock",
+    };
     refresh_bundle(system)?;
-    apply_files(system, &[(path, updated)], rebuild, "flake.lock")?;
-    write_schema(system);
+    apply_files(system, &files, rebuild, label)?;
+    if changed {
+        write_schema(system);
+    }
     Ok(())
 }
 
 /// `lnix shell`: the project's development shell, or `command` run in it.
 pub fn shell(target: Target, pure: bool, command: Vec<String>) -> anyhow::Result<()> {
-    let system = target.system();
+    let system = target.system()?;
     if system.scope != Scope::Project && target.dir.is_none() && !target.system {
         let cwd = std::env::current_dir()?;
         bail!(
@@ -619,6 +957,7 @@ pub fn shell(target: Target, pure: bool, command: Vec<String>) -> anyhow::Result
     }
     if system.scope == Scope::Project && system.is_initialized() {
         refresh_bundle(&system)?;
+        sync_versions(&system)?;
         // Problems in lightnix.toml come as diagnostics rather than as
         // nix-shell's trace.
         let evaluation = system.evaluate()?;
@@ -648,7 +987,7 @@ fn shell_line(words: &[String]) -> String {
 
 /// `lnix schema write`
 pub fn schema(target: Target) -> anyhow::Result<()> {
-    let system = target.system();
+    let system = target.system()?;
     let config = system.config_path();
     if let Some(text) = config::add_schema_directive(&system::read(&config)?, &system.schema_reference()) {
         system::write_atomic(&config, &text)?;
@@ -689,16 +1028,109 @@ fn report_schema(written: &system::SchemaWritten) {
     }
 }
 
-/// Writes lightnix.toml and rebuilds, restoring the file if the build fails.
+/// Writes lightnix.toml (and lnix.lock, for the packages of it pinned at a
+/// version) and rebuilds, restoring the files if the build fails.
 fn apply(system: &System, config: &Config, rebuild: &Rebuild) -> anyhow::Result<()> {
+    let (lock, _) = pin_versions(system, config, None, None, Refresh::Stale)?;
+    apply_with_lock(system, config, lock, rebuild)
+}
+
+/// [`apply`] with lnix.lock as [`pin_versions`] gave it.
+fn apply_with_lock(
+    system: &System,
+    config: &Config,
+    lock: Option<NewFile>,
+    rebuild: &Rebuild,
+) -> anyhow::Result<()> {
     refresh_bundle(system)?;
-    apply_files(system, &[(system.config_path(), config.to_string())], rebuild, "lightnix.toml")
+    let mut files = vec![(system.config_path(), config.to_string())];
+    let label = if lock.is_some() { "lightnix.toml and lnix.lock" } else { "lightnix.toml" };
+    files.extend(lock);
+    apply_files(system, &files, rebuild, label)
+}
+
+/// A file to write, and what to write to it.
+type NewFile = (PathBuf, String);
+
+/// The packages of lightnix.toml pinned at a version (`nodejs@22`).
+fn version_specs(config: &Config) -> anyhow::Result<Vec<String>> {
+    Ok(config
+        .packages()?
+        .into_iter()
+        .map(|p| p.name)
+        .filter(|name| name.contains('@'))
+        .collect())
+}
+
+/// Pins the packages of `config` at their versions in `lock` (lnix.lock as
+/// it is when `None`), looking them up in `nixpkgs` (the configuration's when
+/// `None`). Returns lnix.lock to write, unless it stays as it is, and the
+/// packages whose pins changed.
+fn pin_versions(
+    system: &System,
+    config: &Config,
+    lock: Option<Lock>,
+    nixpkgs: Option<PathBuf>,
+    refresh: Refresh,
+) -> anyhow::Result<(Option<NewFile>, Vec<Pinned>)> {
+    let specs = version_specs(config)?;
+    let path = system.lock_path();
+    let written = std::fs::read_to_string(&path).ok();
+    let mut lock = match lock.map_or_else(|| system.read_lock(), |lock| Ok(Some(lock)))? {
+        Some(lock) => lock,
+        None if specs.is_empty() => return Ok((None, Vec::new())),
+        None => Lock::empty(),
+    };
+    if !specs.is_empty() {
+        // The library has the Nix file that finds versions.
+        refresh_bundle(system)?;
+    }
+    let nixpkgs = match nixpkgs {
+        Some(path) => Some(path),
+        None if specs.is_empty() => None,
+        None => system.nixpkgs()?,
+    };
+    let entry = system.versions_entry();
+    let progress = |message: &str| say!("{message}");
+    let specs: Vec<&str> = specs.iter().map(String::as_str).collect();
+    let pinned = Pinner::new(&entry, nixpkgs, &progress).pin(&mut lock, &specs, refresh)?;
+    let text = lock.to_toml();
+    if written.as_deref() == Some(text.as_str()) || (written.is_none() && lock.is_empty()) {
+        return Ok((None, pinned));
+    }
+    Ok((Some((path, text)), pinned))
+}
+
+/// Pins the packages of lightnix.toml at their versions where lnix.lock
+/// lacks them, writing it (`lnix rebuild`, `lnix shell`).
+fn sync_versions(system: &System) -> anyhow::Result<()> {
+    let (_, config) = system.read_config()?;
+    let (lock, pinned) = pin_versions(system, &config, None, None, Refresh::Stale)?;
+    report_pinned(&pinned);
+    if let Some((path, text)) = lock {
+        let new = !path.exists();
+        system::write_atomic(&path, &text)?;
+        if new {
+            system.track(&[path]);
+        }
+    }
+    Ok(())
+}
+
+fn report_pinned(pinned: &[Pinned]) {
+    for p in pinned {
+        match &p.before {
+            Some(before) => say!("{}: {before} -> {} ({})", p.spec, p.version, p.from),
+            None => say!("Pinned {} at {} ({})", p.spec, p.version, p.from),
+        }
+    }
 }
 
 /// Writes `files` and rebuilds, restoring them if that fails.
 fn apply_files(system: &System, files: &[(PathBuf, String)], rebuild: &Rebuild, file: &str) -> anyhow::Result<()> {
     let action = rebuild.action();
     if let Some(action) = action {
+        system.supports(action)?;
         announce(system, action);
     }
     match system.apply(files, action) {
@@ -708,20 +1140,32 @@ fn apply_files(system: &System, files: &[(PathBuf, String)], rebuild: &Rebuild, 
             }
             Ok(())
         }
-        Err(ApplyError::Rebuild { error, restored: true }) => Err(anyhow::Error::new(error)
-            .context(Afterword(format!("{file} was restored; nothing was changed")))),
-        Err(ApplyError::Rebuild { error, restored: false }) => Err(anyhow::Error::new(error).context(
-            Afterword(format!("{file} could not be restored; it keeps the change that failed")),
-        )),
+        Err(ApplyError::Rebuild { error, restored: true }) => {
+            let were = if files.len() > 1 { "were" } else { "was" };
+            Err(anyhow::Error::new(error).context(Afterword(format!("{file} {were} restored; nothing was changed"))))
+        }
+        Err(ApplyError::Rebuild { error, restored: false }) => {
+            let it = if files.len() > 1 { "they keep" } else { "it keeps" };
+            Err(anyhow::Error::new(error).context(Afterword(format!(
+                "{file} could not be restored; {it} the change that failed"
+            ))))
+        }
         Err(ApplyError::Write(error)) => Err(error.into()),
     }
 }
 
 /// Keeps lightnix/ in step with this lnix.
 fn refresh_bundle(system: &System) -> anyhow::Result<()> {
-    let changed = system.write_bundle()?;
-    if !changed.is_empty() {
-        say!("Updated the LightNix library in lightnix/ ({} file(s))", changed.len());
+    let written = system.write_bundle()?;
+    if !written.changed.is_empty() {
+        say!(
+            "Updated the LightNix library in {}/ ({} file(s))",
+            system.scope.bundle_dir_name(),
+            written.changed.len()
+        );
+    }
+    if written.tracked {
+        say!("Added its new files to git (`git add -N`): the flake only sees tracked files");
     }
     Ok(())
 }
@@ -809,7 +1253,7 @@ fn print_package(info: &PackageInfo, user: Option<&str>, newly_unfree: bool) {
     let version = info.version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
     let description = info.description.as_deref().map(|d| format!(" - {d}")).unwrap_or_default();
     say!("  + {}{version}{description}", info.name);
-    if let Some(recipe) = &info.recipe {
+    if let Some(recipe) = info.recipe.as_ref().filter(|r| applies(r)) {
         print_recipe(recipe, user);
     }
     if info.unfree && newly_unfree {
@@ -829,11 +1273,29 @@ fn print_recipe(recipe: &RecipeInfo, user: Option<&str>) {
         say!("        {path} = {value}");
     }
     match &recipe.install {
-        serde_json::Value::String(target) if target != "environment.systemPackages" => {
+        serde_json::Value::String(target) if !is_default_install(&recipe.install) => {
             say!("        installed into {target}");
         }
         _ => {}
     }
+}
+
+/// Whether installing with `recipe` does more than install the package where
+/// packages go anyway (recipes that only suggest settings).
+fn applies(recipe: &RecipeInfo) -> bool {
+    recipe.description.is_some()
+        || recipe.set.as_object().is_some_and(|set| !set.is_empty())
+        || !is_default_install(&recipe.install)
+}
+
+/// Whether `recipe` installs the very package it is given (`nix/lib/recipes.nix`).
+fn keeps_version(recipe: &RecipeInfo) -> bool {
+    recipe.install != serde_json::Value::Bool(false) || recipe.set.to_string().contains("${package}")
+}
+
+/// Whether `install` of a recipe is where packages without one go.
+pub(crate) fn is_default_install(install: &serde_json::Value) -> bool {
+    matches!(install.as_str(), Some("environment.systemPackages" | "home.packages"))
 }
 
 pub(crate) fn flatten(value: &serde_json::Value, prefix: String, out: &mut Vec<(String, String)>) {

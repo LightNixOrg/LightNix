@@ -7,41 +7,20 @@
 {
   toml ? null,
   files ? [ toml ],
+  # lnix.lock, for packages pinned at a version (`nodejs@22`)
+  lock ? null,
 }:
 let
-  readToml = file: builtins.fromTOML (builtins.readFile file);
-
-  # Recipes shape the module's definitions, which must not depend on `config`,
-  # so they are read from the files directly rather than from the option.
-  userRecipes = builtins.foldl' (acc: file: acc // ((readToml file).lightnix.recipes or { })) { } files;
-
-  tomlModule = file: {
-    _file = file;
-    imports = [
-      (
-        {
-          lib,
-          options,
-          pkgs,
-          ...
-        }:
-        let
-          decode = import ../lib/decode.nix { inherit lib; };
-        in
-        {
-          config = decode.decodeConfig (decode.context {
-            inherit pkgs;
-            baseDir = dirOf file;
-          }) options (readToml file);
-        }
-      )
-    ];
-  };
+  toml' = import ../lib/toml.nix;
 in
 {
   imports = [
     ./options.nix
-    (import ./module.nix { inherit userRecipes; })
+    (import ../lib/install.nix {
+      scope = "nixos";
+      userRecipes = toml'.userRecipes files;
+    })
+    (toml'.versions lock)
   ]
-  ++ map tomlModule files;
+  ++ map toml'.module files;
 }

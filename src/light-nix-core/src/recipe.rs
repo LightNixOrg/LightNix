@@ -5,6 +5,10 @@
 //! `programs.*` modules are applied automatically: they exist to install a
 //! program properly, whereas installing a package does not mean its service
 //! should run. Everything else becomes a suggestion for the CLI.
+//!
+//! home-manager's `programs.*` modules write the configuration files of their
+//! programs, and fail to activate where the user has one already, so for
+//! home-manager every candidate is a suggestion ([`suggestions`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -158,6 +162,21 @@ pub fn build(
                 .map(|c| c.enable_path())
                 .collect();
             recipe
+        })
+        .collect()
+}
+
+/// Recipes that only suggest the modules of their package.
+pub fn suggestions(candidates: &[Candidate]) -> Vec<Recipe> {
+    by_attr(candidates)
+        .into_iter()
+        .map(|(attr, group)| Recipe {
+            name: attr.to_owned(),
+            matches: vec![attr.to_owned()],
+            install: None,
+            enable: Vec::new(),
+            suggest: group.iter().map(|c| c.enable_path()).collect(),
+            note: None,
         })
         .collect()
 }
@@ -318,6 +337,15 @@ mod tests {
         assert!(recipe.enable.is_empty());
         assert_eq!(recipe.suggest, ["programs.foo.enable"]);
         assert!(recipe.note.as_deref().unwrap().contains("foo needs an interface"));
+    }
+
+    #[test]
+    fn suggestions_apply_nothing() {
+        let candidates = [candidate("git", "programs.git"), candidate("git", "services.git-sync")];
+        let recipes = suggestions(&candidates);
+        assert_eq!(recipes.len(), 1);
+        assert!(recipes[0].enable.is_empty());
+        assert_eq!(recipes[0].suggest, ["programs.git.enable", "services.git-sync.enable"]);
     }
 
     #[test]

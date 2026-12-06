@@ -1,0 +1,10 @@
+[home]
+username = "alice"
+homeDirectory = "/home/alice"
+stateVersion = "25.05"
+
+[lightnix]
+packages = ["hello", "no-such-package"]
+
+[programs.gti]
+enable = true

@@ -147,11 +147,15 @@ let
 
   # lnix matches this message to point at the value (light-nix-core
   # explain.rs); keep the wording in step.
+  # `name@version` is a package pinned at a version (./versions.nix).
   lookup =
     ctx: name:
-    lib.attrByPath (lib.splitString "." (lib.removePrefix "pkgs." name)) (throw
-      "lightnix: `${showPath ctx}`: `${name}` is not an attribute of nixpkgs"
-    ) ctx.pkgs;
+    if lib.hasInfix "@" name then
+      ctx.versions (showPath ctx) name
+    else
+      lib.attrByPath (lib.splitString "." (lib.removePrefix "pkgs." name)) (throw
+        "lightnix: `${showPath ctx}`: `${name}` is not an attribute of nixpkgs"
+      ) ctx.pkgs;
 
   decodeHint =
     ctx: hint: value:
@@ -249,12 +253,14 @@ in
 
   # `wrap option value` post-processes every decoded option value, including
   # options inside submodules (used by recipes to lower priorities).
+  # `versions` resolves `name@version` (./versions.nix, with lnix.lock).
   context =
     {
       pkgs,
       baseDir,
       path ? [ ],
       wrap ? _: value: value,
+      versions ? import ./versions.nix { inherit lib pkgs; },
     }:
     {
       inherit
@@ -262,6 +268,7 @@ in
         baseDir
         path
         wrap
+        versions
         ;
     };
 

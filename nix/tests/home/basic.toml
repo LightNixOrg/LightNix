@@ -1,0 +1,17 @@
+[home]
+username = "alice"
+homeDirectory = "/home/alice"
+stateVersion = "25.05"
+
+[lightnix]
+packages = ["hello", "ripgrep", "git", "vscode"]
+allowUnfree = ["vscode"]
+
+[lightnix.recipes.git-for-user]
+match = ["git"]
+install = false
+set.programs.git.enable = true
+set.home.sessionVariables.GIT_OWNER = "${user}"
+
+[home.sessionVariables]
+EDITOR = "vim"

@@ -6,16 +6,22 @@
   ...
 }:
 let
-  lockFile = ../lnix.lock;
-  lock = if builtins.pathExists lockFile then builtins.fromTOML (builtins.readFile lockFile) else null;
+  lockFile = if builtins.pathExists ../lnix.lock then ../lnix.lock else null;
+  lock = if lockFile != null then builtins.fromTOML (builtins.readFile lockFile) else { };
   pinned = builtins.fetchTarball { inherit (lock.nixpkgs) url sha256; };
   isPinned = toString pkgs.path == toString pinned;
 in
 {
-  imports = [ (import ./nixos { toml = ../lightnix.toml; }) ];
+  imports = [
+    (import ./nixos {
+      toml = ../lightnix.toml;
+      lock = lockFile;
+    })
+  ];
 
-  # Without a lock (flakes), nixpkgs is pinned by flake.lock instead.
-  config = lib.mkIf (lock != null) {
+  # With flakes, nixpkgs is pinned by flake.lock instead, and lnix.lock only
+  # pins packages at versions.
+  config = lib.mkIf (lock ? nixpkgs) {
     # `nix-shell -p` and plain `nixos-rebuild` use the pinned nixpkgs too.
     nix.nixPath = [
       "nixpkgs=${pinned}"

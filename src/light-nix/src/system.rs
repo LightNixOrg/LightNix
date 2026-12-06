@@ -5,6 +5,13 @@
 //!   lnix.lock           pinned nixpkgs (not with flakes)
 //!   lightnix/           the Nix library, rewritten by lnix
 //!
+//! or a home-manager configuration (`~/.config/home-manager`)
+//!
+//!   home.nix            hand-written; imports ./lightnix
+//!   lightnix.toml       settings
+//!   lnix.lock           pinned nixpkgs and home-manager (not with flakes)
+//!   lightnix/           the Nix library, rewritten by lnix
+//!
 //! or a project with a development shell
 //!
 //!   lightnix.toml       packages and environment of the shell
@@ -12,11 +19,13 @@
 //!   shell.nix           for nix-shell and direnv; calls ./.lightnix
 //!   .lightnix/          the Nix library, rewritten by lnix
 //!
-//! With a flake.nix, nixpkgs is the `nixpkgs` input locked in flake.lock.
+//! With a flake.nix, nixpkgs is the `nixpkgs` input locked in flake.lock,
+//! and home-manager its `home-manager` input.
 
+use std::cell::OnceCell;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use light_nix_core::config::{Config, ConfigError};
 use light_nix_core::diagnostic::{self, Diagnostic, Report};
@@ -37,6 +46,16 @@ use crate::schema::{Extraction, Extractor};
 
 pub const CONFIG_FILE: &str = "lightnix.toml";
 pub const CONFIGURATION_NIX: &str = "configuration.nix";
+pub const HOME_NIX: &str = "home.nix";
+
+/// Where home-manager keeps a user's configuration: `~/.config/home-manager`.
+pub fn home_manager_dir() -> Option<PathBuf> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(config.join("home-manager"))
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SystemError {
@@ -54,16 +73,21 @@ pub enum SystemError {
     #[error("{}: {source}", path.display())]
     FlakeLock { path: PathBuf, source: FlakeLockError },
     #[error(
-        "{} is not set up for lnix; run `lnix init` first (`lnix init --project` for a development shell)",
+        "{} is not set up for lnix; run `lnix init` first (`lnix init --project` for a development shell, \
+         `lnix init --user` for your home-manager configuration)",
         .0.display()
     )]
     NotInitialized(PathBuf),
-    #[error("{} is a NixOS configuration, not a project; `lnix init --project` sets up a development shell", .0.display())]
+    #[error("{} is not a project; `lnix init --project` sets up a development shell", .0.display())]
     NotAProject(PathBuf),
     #[error(transparent)]
     Nix(#[from] NixError),
     #[error("`{command}` failed")]
     Rebuild { command: String },
+    #[error("{0}")]
+    Unsupported(String),
+    #[error("{} has no homeConfigurations.{names}", .flake.display())]
+    NoHomeConfiguration { flake: PathBuf, names: String },
 }
 
 impl SystemError {
@@ -125,15 +149,22 @@ pub struct SchemaWritten {
 pub enum Scope {
     /// A NixOS configuration.
     Nixos,
+    /// A user's home-manager configuration.
+    Home,
     /// The development shell of a project.
     Project,
 }
 
 impl Scope {
-    /// The scope of a directory: projects have their library in `.lightnix`.
+    /// The scope of a directory: projects have their library in `.lightnix`,
+    /// home-manager configurations a home.nix (or the library for it).
     pub fn of(dir: &Path) -> Scope {
         if dir.join(bundle::PROJECT_DIR_NAME).is_dir() {
             Scope::Project
+        } else if dir.join(bundle::DIR_NAME).join("home").is_dir()
+            || (dir.join(HOME_NIX).is_file() && !dir.join(CONFIGURATION_NIX).is_file())
+        {
+            Scope::Home
         } else {
             Scope::Nixos
         }
@@ -143,13 +174,14 @@ impl Scope {
     fn name(self) -> &'static str {
         match self {
             Scope::Nixos => "nixos",
+            Scope::Home => "home",
             Scope::Project => "project",
         }
     }
 
     pub fn bundle_dir_name(self) -> &'static str {
         match self {
-            Scope::Nixos => bundle::DIR_NAME,
+            Scope::Nixos | Scope::Home => bundle::DIR_NAME,
             Scope::Project => bundle::PROJECT_DIR_NAME,
         }
     }
@@ -157,7 +189,17 @@ impl Scope {
     fn bundle_files(self) -> &'static [(&'static str, &'static str)] {
         match self {
             Scope::Nixos => bundle::FILES,
+            Scope::Home => bundle::HOME_FILES,
             Scope::Project => bundle::PROJECT_FILES,
+        }
+    }
+
+    /// The hand-written Nix file that imports the library.
+    pub fn configuration_file(self) -> Option<&'static str> {
+        match self {
+            Scope::Nixos => Some(CONFIGURATION_NIX),
+            Scope::Home => Some(HOME_NIX),
+            Scope::Project => None,
         }
     }
 }
@@ -168,6 +210,8 @@ pub struct System {
     pub scope: Scope,
     /// nixpkgs to use instead of the pinned one.
     pub nixpkgs_override: Option<PathBuf>,
+    /// The name of the flake's home configuration, once found.
+    home_configuration: OnceCell<String>,
 }
 
 /// What `lnix install` needs to know about a package (`nix/cli/packages.nix`).
@@ -226,10 +270,16 @@ impl System {
     /// The directory `dir`, of the scope its files say.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         let dir = dir.into();
+        Self::with_scope(Scope::of(&dir), dir)
+    }
+
+    /// The directory `dir`, to be set up for `scope`.
+    pub fn with_scope(scope: Scope, dir: impl Into<PathBuf>) -> Self {
         Self {
-            scope: Scope::of(&dir),
-            dir,
+            dir: dir.into(),
+            scope,
             nixpkgs_override: None,
+            home_configuration: OnceCell::new(),
         }
     }
 
@@ -241,8 +291,9 @@ impl System {
         self.dir.join(lock::FILE_NAME)
     }
 
+    /// configuration.nix, or home.nix of a home-manager configuration.
     pub fn configuration_path(&self) -> PathBuf {
-        self.dir.join(CONFIGURATION_NIX)
+        self.dir.join(self.scope.configuration_file().unwrap_or(CONFIGURATION_NIX))
     }
 
     pub fn bundle_dir(&self) -> PathBuf {
@@ -314,6 +365,17 @@ impl System {
             .map_err(|source| SystemError::FlakeLock { path, source })
     }
 
+    /// The input `name` of the flake, or `None` when it is not locked yet.
+    pub fn read_flake_input(&self, name: &str) -> Result<Option<Locked>, SystemError> {
+        let path = self.flake_lock_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        flake_lock::input(&read(&path)?, name)
+            .map(Some)
+            .map_err(|source| SystemError::FlakeLock { path, source })
+    }
+
     /// The nixpkgs to evaluate with: the override, the revision pinned in
     /// flake.lock or lnix.lock (fetched if needed), or `None` for
     /// `<nixpkgs>`.
@@ -327,8 +389,24 @@ impl System {
                 None => Ok(None),
             };
         }
-        match self.read_lock()? {
-            Some(lock) => Ok(Some(nixpkgs::realise(&Nix::new(None, None), &lock.nixpkgs)?)),
+        match self.read_lock()?.and_then(|lock| lock.nixpkgs) {
+            Some(pin) => Ok(Some(nixpkgs::realise(&Nix::new(None, None), &pin)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The home-manager to evaluate with: the revision pinned in flake.lock
+    /// or lnix.lock (fetched if needed), or `None` for `<home-manager>`.
+    pub fn home_manager(&self) -> Result<Option<PathBuf>, SystemError> {
+        let nix = Nix::new(None, None);
+        if self.is_flake() {
+            return match self.read_flake_input(flake_lock::HOME_MANAGER)? {
+                Some(locked) => Ok(Some(nixpkgs::realise_locked(&nix, &locked)?)),
+                None => Ok(None),
+            };
+        }
+        match self.read_lock()?.and_then(|lock| lock.home_manager) {
+            Some(pin) => Ok(Some(nixpkgs::realise(&nix, &pin)?)),
             None => Ok(None),
         }
     }
@@ -344,7 +422,7 @@ impl System {
     pub fn write_schema(&self) -> Result<SchemaWritten, SystemError> {
         self.ensure_initialized()?;
         let (extraction, without_configuration) = match self.scope {
-            Scope::Nixos => self.extract_nixos()?,
+            Scope::Nixos | Scope::Home => self.extract_configured()?,
             Scope::Project => {
                 let extractor = Extractor {
                     nixpkgs: self.nixpkgs()?,
@@ -362,6 +440,7 @@ impl System {
         if let serde_json::Value::Object(map) = &mut json {
             let after = match self.scope {
                 Scope::Nixos => ", e.g. after adding modules to configuration.nix",
+                Scope::Home => ", e.g. after adding modules to home.nix",
                 Scope::Project => "",
             };
             map.insert(
@@ -387,35 +466,78 @@ impl System {
         })
     }
 
-    /// The NixOS options of the pinned nixpkgs and, if it can be had, of
-    /// configuration.nix's imports, with the reason when they are missing.
-    fn extract_nixos(&self) -> Result<(Extraction, Option<String>), SystemError> {
+    /// The NixOS (or home-manager) options of the pinned sources and, if it
+    /// can be had, of the imports of configuration.nix (or home.nix), with
+    /// the reason when they are missing.
+    fn extract_configured(&self) -> Result<(Extraction, Option<String>), SystemError> {
         let configuration = self.configuration_path();
+        let file = configuration.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let import = format!("./{}", bundle::DIR_NAME);
         let imports_library = nix_imports::add_import(&read(&configuration)?, &import) == ImportPatch::Present;
         let mut extractor = Extractor {
             nixpkgs: self.nixpkgs()?,
             configuration: imports_library.then_some(configuration),
+            home_manager: match self.scope {
+                Scope::Home => self.home_manager()?,
+                _ => None,
+            },
             ..Extractor::default()
         };
-        let mut without_configuration =
-            (!imports_library).then(|| format!("configuration.nix does not import {import}"));
-        let extraction = match extractor.extract_nixos() {
+        let extract = |extractor: &Extractor| match self.scope {
+            Scope::Home => extractor.extract_home(),
+            _ => extractor.extract_nixos(),
+        };
+        let mut without_configuration = (!imports_library).then(|| format!("{file} does not import {import}"));
+        let extraction = match extract(&extractor) {
             Ok(extraction) => extraction,
             Err(error) if extractor.configuration.is_some() => {
-                without_configuration = Some(format!("evaluating configuration.nix failed: {error}"));
+                without_configuration = Some(format!("evaluating {file} failed: {error}"));
                 extractor.configuration = None;
-                extractor.extract_nixos()?
+                extract(&extractor)?
             }
             Err(error) => return Err(error.into()),
         };
         Ok((extraction, without_configuration))
     }
 
-    /// Writes the Nix library, returning the files that changed.
-    pub fn write_bundle(&self) -> Result<Vec<&'static str>, SystemError> {
+    /// Writes the Nix library, returning the files that changed. A flake
+    /// sees only the files git knows, so new files of a flake in a git
+    /// repository are added to its index as intended (`git add -N`), as Nix
+    /// would ask for.
+    pub fn write_bundle(&self) -> Result<BundleWritten, SystemError> {
         let dir = self.bundle_dir();
-        bundle::write(&dir, self.scope.bundle_files()).map_err(|e| SystemError::io(&dir, e))
+        let files = self.scope.bundle_files();
+        let new: Vec<PathBuf> = files
+            .iter()
+            .map(|(path, _)| dir.join(path))
+            .filter(|path| !path.exists())
+            .collect();
+        let changed = bundle::write(&dir, files).map_err(|e| SystemError::io(&dir, e))?;
+        let tracked = self.track(&new);
+        Ok(BundleWritten { changed, tracked })
+    }
+
+    /// Adds new files of a flake in a git repository to the git index as
+    /// intended (`git add -N`), so that the flake sees them; returns whether
+    /// it did.
+    pub fn track(&self, new: &[PathBuf]) -> bool {
+        self.is_flake()
+            && !new.is_empty()
+            && Command::new("git")
+                .arg("-C")
+                .arg(&self.dir)
+                .args(["add", "--intent-to-add", "--"])
+                .args(new)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+    }
+
+    /// `nix/cli/versions.nix` of the library, for pinning packages at
+    /// versions ([`crate::versions`]).
+    pub fn versions_entry(&self) -> PathBuf {
+        self.bundle_dir().join("cli/versions.nix")
     }
 
     /// What lnix knows about packages. Without `lnix init`, with the
@@ -459,6 +581,17 @@ impl System {
             let mut command = Command::new("nix-instantiate");
             let shell = self.shell_expr(nixpkgs);
             command.args(["--eval", "--expr", &format!("({shell}).drvPath")]);
+            command
+        } else if self.scope == Scope::Home && self.is_flake() {
+            let mut command = Command::new("nix");
+            command
+                .args(["--extra-experimental-features", "nix-command flakes", "eval", "--raw"])
+                .arg(format!("{}.activationPackage.drvPath", self.home_flake_attr()?));
+            command
+        } else if self.scope == Scope::Home {
+            let mut command = Command::new("nix-instantiate");
+            let home = self.home_expr(nixpkgs)?;
+            command.args(["--eval", "--expr", &format!("({home}).activationPackage.drvPath")]);
             command
         } else if self.is_flake() {
             let mut command = Command::new("nix");
@@ -504,14 +637,22 @@ impl System {
     }
 
     /// Every problem in lightnix.toml that `nix/cli/check.nix` finds. With
-    /// flakes, configuration.nix is evaluated without the flake's arguments
-    /// (such as `inputs`), which may keep this from finding anything.
+    /// flakes, configuration.nix (or home.nix) is evaluated without the
+    /// flake's arguments (such as `inputs`), which may keep this from finding
+    /// anything.
     pub fn check(&self, nixpkgs: Option<&Path>) -> Result<Vec<Problem>, SystemError> {
         let nix = Nix::new(nixpkgs.map(Path::to_owned), None);
         let (configuration, toml) = (self.configuration_path(), self.config_path());
+        let home_manager = match self.scope {
+            Scope::Home => self.home_manager()?,
+            _ => None,
+        };
         let mut args = vec![("scope", Arg::Str(self.scope.name())), ("toml", Arg::Path(&toml))];
-        if self.scope == Scope::Nixos {
+        if self.scope != Scope::Project {
             args.push(("configuration", Arg::Path(&configuration)));
+        }
+        if let Some(path) = &home_manager {
+            args.push(("homeManager", Arg::Path(path)));
         }
         let output = nix.eval_with(&self.bundle_dir().join("cli/check.nix"), &args)?;
         Ok(serde_json::from_slice(&output).map_err(NixError::from)?)
@@ -521,11 +662,62 @@ impl System {
     fn shell_expr(&self, nixpkgs: Option<&Path>) -> String {
         let path = |path: &Path| format!("({})", nix_path_expr(&absolute(path)));
         let nixpkgs = nixpkgs.map_or_else(|| "null".to_owned(), path);
+        let lock = self.lock_path();
+        let lock = if lock.is_file() { path(&lock) } else { "null".to_owned() };
         format!(
-            "import {} {{ toml = {}; nixpkgs = {nixpkgs}; }}",
+            "import {} {{ toml = {}; nixpkgs = {nixpkgs}; lock = {lock}; }}",
             path(&self.bundle_dir()),
             path(&self.config_path()),
         )
+    }
+
+    /// A Nix expression for the home-manager configuration (home-manager's
+    /// evaluation of it, with `activationPackage`).
+    fn home_expr(&self, nixpkgs: Option<&Path>) -> Result<String, SystemError> {
+        let path = |path: &Path| format!("({})", nix_path_expr(&absolute(path)));
+        let nixpkgs = nixpkgs.map_or_else(|| "null".to_owned(), path);
+        let home_manager = self.home_manager()?.map_or_else(|| "null".to_owned(), |p| path(&p));
+        Ok(format!(
+            "import {} {{ configuration = {}; nixpkgs = {nixpkgs}; homeManager = {home_manager}; }}",
+            path(&self.bundle_dir().join("home/eval.nix")),
+            path(&self.configuration_path()),
+        ))
+    }
+
+    /// The flake's home configuration: `homeConfigurations."<user>@<host>"`
+    /// or `homeConfigurations."<user>"`, the ones home-manager looks for.
+    fn home_flake_attr(&self) -> Result<String, SystemError> {
+        let flake = absolute(&self.dir);
+        if let Some(name) = self.home_configuration.get() {
+            return Ok(format!("{}#homeConfigurations.{}", flake.display(), nix_string(name)));
+        }
+        let user = std::env::var("USER").unwrap_or_default();
+        let candidates = [format!("{user}@{}", hostname()), user];
+        let candidates_json = serde_json::to_string(&candidates).expect("strings serialize");
+        let mut command = Command::new("nix");
+        command
+            .args(["--extra-experimental-features", "nix-command flakes", "eval", "--json"])
+            .arg(format!("{}#homeConfigurations", flake.display()))
+            .arg("--apply")
+            .arg(format!(
+                "configurations: builtins.filter (name: configurations ? ${{name}}) (builtins.fromJSON {})",
+                nix_string(&candidates_json)
+            ));
+        let output = command.output().map_err(NixError::spawn(&command))?;
+        if !output.status.success() {
+            return Err(NixError::Eval(crate::nix::last_error_line(&output.stderr)).into());
+        }
+        let found: Vec<String> = serde_json::from_slice(&output.stdout).map_err(NixError::from)?;
+        let Some(name) = found.into_iter().next() else {
+            let names: Vec<String> = candidates.iter().map(|c| nix_string(c)).collect();
+            return Err(SystemError::NoHomeConfiguration {
+                flake: self.dir.join("flake.nix"),
+                names: names.join(" or homeConfigurations."),
+            });
+        };
+        let attr = format!("{}#homeConfigurations.{}", flake.display(), nix_string(&name));
+        let _ = self.home_configuration.set(name);
+        Ok(attr)
     }
 
     /// The command that enters the project's development shell, running
@@ -568,7 +760,11 @@ impl System {
                 toml_text: text,
                 read: &read,
                 similar_packages: &similar_packages,
-                nixos: self.scope == Scope::Nixos,
+                options: match self.scope {
+                    Scope::Nixos => explain::Options::Nixos,
+                    Scope::Home => explain::Options::HomeManager,
+                    Scope::Project => explain::Options::Shell,
+                },
             },
         )
     }
@@ -592,11 +788,17 @@ impl System {
     ///
     /// A project's shell is not activated: every action but
     /// [`Action::Check`] builds (or downloads) its packages, so that they
-    /// are there when the shell is entered.
+    /// are there when the shell is entered. A home configuration is built,
+    /// and activated by [`Action::Switch`].
     pub fn rebuild(&self, action: Action) -> Result<Evaluation, SystemError> {
+        self.supports(action)?;
         let nixpkgs = self.nixpkgs()?;
         let evaluation = self.evaluate_with(nixpkgs.as_deref())?;
         if action == Action::Check {
+            return Ok(evaluation);
+        }
+        if self.scope == Scope::Home && action != Action::DryBuild {
+            self.build_home(nixpkgs.as_deref(), action == Action::Switch)?;
             return Ok(evaluation);
         }
         let mut command = match self.scope {
@@ -607,6 +809,11 @@ impl System {
                 if action == Action::DryBuild {
                     command.arg("--dry-run");
                 }
+                command
+            }
+            Scope::Home => {
+                let mut command = self.home_build_command(nixpkgs.as_deref())?;
+                command.arg("--dry-run");
                 command
             }
             Scope::Nixos => {
@@ -626,6 +833,64 @@ impl System {
         let status = command.status().map_err(NixError::spawn(&command))?;
         if status.success() {
             Ok(evaluation)
+        } else {
+            Err(SystemError::Rebuild { command: shown })
+        }
+    }
+
+    /// Whether `action` applies to this configuration.
+    pub fn supports(&self, action: Action) -> Result<(), SystemError> {
+        if self.scope == Scope::Home && matches!(action, Action::Boot | Action::Test) {
+            return Err(SystemError::Unsupported(
+                "a home configuration has no boot entry; `switch` activates it, `build` only builds it".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The command that builds the activation package of the home
+    /// configuration, printing its store path.
+    fn home_build_command(&self, nixpkgs: Option<&Path>) -> Result<Command, SystemError> {
+        if self.is_flake() {
+            let mut command = Command::new("nix");
+            command
+                .args(["--extra-experimental-features", "nix-command flakes", "build"])
+                .args(["--no-link", "--print-out-paths"])
+                .arg(format!("{}.activationPackage", self.home_flake_attr()?));
+            Ok(command)
+        } else {
+            let mut command = Command::new("nix-build");
+            let home = self.home_expr(nixpkgs)?;
+            command.args(["--no-out-link", "--expr", &format!("({home}).activationPackage")]);
+            Ok(command)
+        }
+    }
+
+    /// Builds the home configuration and, if `activate`, activates it as
+    /// `home-manager switch` does: its `activate` script links the files
+    /// into the home directory and makes it the current generation.
+    fn build_home(&self, nixpkgs: Option<&Path>, activate: bool) -> Result<(), SystemError> {
+        let mut command = self.home_build_command(nixpkgs)?;
+        command.stderr(Stdio::inherit());
+        let shown = shell_words(&command);
+        let output = command.output().map_err(NixError::spawn(&command))?;
+        if !output.status.success() {
+            return Err(SystemError::Rebuild { command: shown });
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let Some(package) = stdout.lines().map(str::trim).rfind(|line| !line.is_empty()) else {
+            return Err(SystemError::Rebuild { command: shown });
+        };
+        if !activate {
+            eprintln!("{package}");
+            return Ok(());
+        }
+        let mut activate = Command::new(Path::new(package).join("activate"));
+        activate.stdout(Stdio::from(io::stderr()));
+        let shown = shell_words(&activate);
+        let status = activate.status().map_err(NixError::spawn(&activate))?;
+        if status.success() {
+            Ok(())
         } else {
             Err(SystemError::Rebuild { command: shown })
         }
@@ -651,6 +916,12 @@ impl System {
             }
             originals.push((path.clone(), original));
         }
+        let new: Vec<PathBuf> = originals
+            .iter()
+            .filter(|(_, original)| original.is_none())
+            .map(|(path, _)| path.clone())
+            .collect();
+        let tracked = self.track(&new);
         let Some(action) = action else {
             return Ok(None);
         };
@@ -658,10 +929,29 @@ impl System {
             Ok(evaluation) => Ok(Some(evaluation)),
             Err(error) => {
                 let restored = restore(&originals);
+                if tracked {
+                    // The files are gone again, and so is their place in git.
+                    let _ = Command::new("git")
+                        .arg("-C")
+                        .arg(&self.dir)
+                        .args(["reset", "-q", "--"])
+                        .args(&new)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
                 Err(ApplyError::Rebuild { error, restored })
             }
         }
     }
+}
+
+/// The outcome of [`System::write_bundle`].
+#[derive(Debug)]
+pub struct BundleWritten {
+    pub changed: Vec<&'static str>,
+    /// Whether new files were added to git for the flake.
+    pub tracked: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -754,6 +1044,52 @@ packages = []
 # RUST_LOG = \"debug\"
 ",
         schema = bundle::schema_reference(bundle::PROJECT_DIR_NAME),
+    )
+}
+
+/// Who the home configuration is for, written to lightnix.toml by
+/// `lnix init --user` unless home.nix says it.
+pub struct HomeUser<'a> {
+    pub username: &'a str,
+    pub home_directory: &'a str,
+    /// The home-manager release.
+    pub state_version: &'a str,
+}
+
+/// The initial `lightnix.toml` of a home-manager configuration.
+pub fn initial_home_config(user: Option<&HomeUser>) -> String {
+    let home = match user {
+        Some(user) => format!(
+            "\
+[home]
+username = {}
+homeDirectory = {}
+# The home-manager release this configuration was first written for. Keep it
+# when updating: it is not the version in use, but the defaults it expects.
+stateVersion = {}
+
+",
+            toml_edit::Value::from(user.username),
+            toml_edit::Value::from(user.home_directory),
+            toml_edit::Value::from(user.state_version),
+        ),
+        None => String::new(),
+    };
+    format!(
+        "\
+#:schema {schema}
+# LightNix settings of your home-manager configuration, written in TOML.
+# Option names are those of https://home-manager-options.extranix.com, e.g.
+#   programs.git.enable = true
+# They merge with home.nix, which remains for anything TOML cannot express.
+# `lnix install --user`, `lnix remove --user` and `lnix set --user` edit this
+# file and keep your comments.
+
+{home}[lightnix]
+# Installed with `lnix install --user <name>`; `lnix search <words>` finds them.
+packages = []
+",
+        schema = bundle::schema_reference(bundle::DIR_NAME),
     )
 }
 

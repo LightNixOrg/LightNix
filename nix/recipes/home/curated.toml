@@ -1,0 +1,7 @@
+# Hand-written home-manager recipes. They take precedence over generated.toml.
+# See nix/lib/recipes.nix for the format.
+#
+# home-manager's programs.* modules write the configuration files of their
+# programs (~/.bashrc, ~/.config/git/config, ...), and activation fails when
+# such a file exists already. Recipes here therefore only suggest them, unless
+# a module is known to leave the user's files alone.
