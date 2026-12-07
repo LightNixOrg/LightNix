@@ -2,7 +2,12 @@
 # them in TOML. Read by the Nix decoder (decode.nix) and by the schema
 # generator, keyed by the full option path.
 #
-# kind = "pkgs": an attribute path into nixpkgs, e.g. "linuxPackages_latest".
+# kind = "pkgs": an attribute path into nixpkgs, e.g. "linuxPackages_latest";
+#               on a list option, each element is one.
 
 [options."boot.kernelPackages"]
+kind = "pkgs"
+
+# Its elements are ibus-engine, a package type of its own.
+[options."i18n.inputMethod.ibus.engines"]
 kind = "pkgs"

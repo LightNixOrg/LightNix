@@ -33,6 +33,18 @@ pub struct PackageEntry {
     pub name: String,
     /// Recipe chosen explicitly with `{ name = ..., recipe = ... }`.
     pub recipe: Option<String>,
+    /// Arguments of `.override`, with `{ name = ..., override = { ... } }`:
+    /// names and values as written.
+    pub overrides: Vec<(String, String)>,
+}
+
+/// A flake of `lightnix.inputs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputEntry {
+    pub name: String,
+    pub url: String,
+    /// Its modules to import.
+    pub modules: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +127,51 @@ impl Config {
         }
         push(self.array_mut(&[LIGHTNIX, "packages"])?, name.into());
         Ok(true)
+    }
+
+    /// Lists `name` in `lightnix.packages` with a recipe chosen for it and
+    /// arguments for its `.override`, as `{ name = ..., recipe = ...,
+    /// override = { ... } }` (a plain name without them), in place of an
+    /// entry of that name.
+    pub fn put_package(
+        &mut self,
+        name: &str,
+        recipe: Option<&str>,
+        overrides: &[(String, Value)],
+    ) -> Result<(), ConfigError> {
+        let value: Value = if recipe.is_none() && overrides.is_empty() {
+            name.into()
+        } else {
+            let mut table = InlineTable::new();
+            table.insert("name", name.into());
+            if let Some(recipe) = recipe {
+                table.insert("recipe", recipe.into());
+            }
+            if !overrides.is_empty() {
+                let mut args = InlineTable::new();
+                for (key, value) in overrides {
+                    let mut value = value.clone();
+                    value.decor_mut().clear();
+                    args.insert(key, value);
+                }
+                args.fmt();
+                table.insert("override", Value::InlineTable(args));
+            }
+            table.fmt();
+            Value::InlineTable(table)
+        };
+        let array = self.array_mut(&[LIGHTNIX, "packages"])?;
+        let index = array.iter().position(|v| package_entry(v).is_some_and(|p| p.name == name));
+        match index {
+            Some(index) => {
+                let decor = array.get(index).expect("found").decor().clone();
+                let mut value = value;
+                *value.decor_mut() = decor;
+                array.replace_formatted(index, value);
+            }
+            None => push(array, value),
+        }
+        Ok(())
     }
 
     /// Removes `name` from `lightnix.packages`; returns false if it was not listed.
@@ -209,6 +266,64 @@ impl Config {
         Ok(true)
     }
 
+    /// Writes `lines` as a comment above the option at `path`, where the
+    /// option's key starts its line (not inside a dotted key). Returns
+    /// whether it could.
+    pub fn comment(&mut self, path: &[&str], lines: &[String]) -> bool {
+        let Some((last, parents)) = path.split_last() else {
+            return false;
+        };
+        let mut table = self.doc.as_table_mut() as &mut dyn toml_edit::TableLike;
+        for key in parents {
+            let Some(item) = table.get_mut(key) else { return false };
+            let Some(inner) = item.as_table_like_mut() else { return false };
+            table = inner;
+        }
+        if table.is_dotted() {
+            return false;
+        }
+        let Some(mut key) = table.key_mut(last) else { return false };
+        let text: String = lines.iter().map(|line| format!("# {line}\n").replace("# \n", "#\n")).collect();
+        let prefix = key.leaf_decor().prefix().and_then(|p| p.as_str()).unwrap_or("").to_owned();
+        key.leaf_decor_mut().set_prefix(format!("{prefix}{text}"));
+        true
+    }
+
+    /// `lightnix.inputs`: flakes to take packages and modules from.
+    pub fn inputs(&self) -> Result<Vec<InputEntry>, ConfigError> {
+        let Some(item) = self.get(&[LIGHTNIX, "inputs"]) else {
+            return Ok(Vec::new());
+        };
+        let unexpected = |path: String| ConfigError::Unexpected {
+            path,
+            expected: "a table of inputs, each with a `url`",
+        };
+        let table = item.as_table_like().ok_or_else(|| unexpected("lightnix.inputs".into()))?;
+        table
+            .iter()
+            .map(|(name, input)| {
+                let path = || format!("lightnix.inputs.{name}");
+                let input = input.as_table_like().ok_or_else(|| unexpected(path()))?;
+                let url = input.get("url").and_then(Item::as_str).ok_or_else(|| unexpected(path()))?;
+                let modules = match input.get("modules") {
+                    None => Vec::new(),
+                    Some(item) => item
+                        .as_array()
+                        .and_then(|a| a.iter().map(|v| v.as_str().map(str::to_owned)).collect())
+                        .ok_or_else(|| ConfigError::Unexpected {
+                            path: format!("{}.modules", path()),
+                            expected: "a list of module names",
+                        })?,
+                };
+                Ok(InputEntry {
+                    name: name.to_owned(),
+                    url: url.to_owned(),
+                    modules,
+                })
+            })
+            .collect()
+    }
+
     pub fn primary_user(&self) -> Option<&str> {
         self.get(&[LIGHTNIX, "primaryUser"])?.as_str()
     }
@@ -275,10 +390,24 @@ fn package_entry(value: &Value) -> Option<PackageEntry> {
         Value::String(name) => Some(PackageEntry {
             name: name.value().clone(),
             recipe: None,
+            overrides: Vec::new(),
         }),
         Value::InlineTable(table) => Some(PackageEntry {
             name: table.get("name")?.as_str()?.to_owned(),
             recipe: table.get("recipe").and_then(Value::as_str).map(str::to_owned),
+            overrides: table
+                .get("override")
+                .and_then(Value::as_inline_table)
+                .map(|o| {
+                    o.iter()
+                        .map(|(k, v)| {
+                            let mut v = v.clone();
+                            v.decor_mut().clear();
+                            (k.to_owned(), v.to_string())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         }),
         _ => None,
     }
@@ -723,6 +852,37 @@ isNormalUser = true
         // Only the comments that start the file count.
         let inside = "x = 1\n#:schema ./other.json\n";
         assert!(add_schema_directive(inside, "./lightnix/schema.json").is_some());
+    }
+
+    #[test]
+    fn puts_packages_with_overrides() {
+        let source = "[lightnix]\npackages = [\n  \"vim\", # editor\n  \"gtk-theme\",\n]\n";
+        let mut config = Config::parse(source).unwrap();
+        let overrides = [
+            ("variant".to_owned(), Value::from("mocha")),
+            ("accents".to_owned(), parse_value(r#"["blue"]"#)),
+        ];
+        config.put_package("vim", None, &overrides[..1]).unwrap();
+        config.put_package("gtk-theme", Some("plain"), &overrides).unwrap();
+        config.put_package("hello", None, &[]).unwrap();
+        assert_eq!(
+            config.to_string(),
+            "[lightnix]\npackages = [\n  { name = \"vim\", override = { variant = \"mocha\" } }, # editor\n  \
+             { name = \"gtk-theme\", recipe = \"plain\", override = { variant = \"mocha\", accents = [\"blue\"] } },\n  \
+             \"hello\",\n]\n"
+        );
+        let packages = config.packages().unwrap();
+        assert_eq!(packages[1].recipe.as_deref(), Some("plain"));
+        assert_eq!(
+            packages[1].overrides,
+            [
+                ("variant".to_owned(), "\"mocha\"".to_owned()),
+                ("accents".to_owned(), "[\"blue\"]".to_owned())
+            ]
+        );
+        // Back to a plain name.
+        config.put_package("vim", None, &[]).unwrap();
+        assert!(config.to_string().contains("  \"vim\", # editor\n"));
     }
 
     #[test]

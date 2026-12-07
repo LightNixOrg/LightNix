@@ -8,6 +8,8 @@
   # "nixos", "home" or "project"; see ../lib/scopes.nix
   scope ? "nixos",
   toml,
+  # lnix.lock, for the flakes of lightnix.inputs (`ags#agsFull`)
+  lock ? null,
   # JSON list of attribute paths
   names,
 }:
@@ -50,11 +52,26 @@ let
     in
     if r.success then r.value else default;
 
+  decode = import ../lib/decode.nix { inherit lib; };
+  inputsCtx = decode.context {
+    inherit pkgs;
+    baseDir = ./.;
+    inputs = (import ../lib/inputs.nix { inherit lock; files = [ toml ]; }).flakes;
+  };
   # Attribute access can throw (removed packages are aliases to `throw`).
+  # `input#name` is a package of an input, which is missing if it throws.
   resolve =
     path:
     let
-      r = tryEval (lib.attrByPath path null pkgs);
+      name = lib.concatStringsSep "." path;
+      r =
+        if lib.hasInfix "#" name then
+          let
+            found = tryEval (decode.lookup inputsCtx name);
+          in
+          if found.success then found else { success = true; value = null; }
+        else
+          tryEval (lib.attrByPath path null pkgs);
     in
     if !r.success then
       {
@@ -70,14 +87,23 @@ let
         value = r.value;
       };
 
-  # Names next to a missing one, for "did you mean".
+  # Names next to a missing one, for "did you mean": for `input#name`, the
+  # packages of the input.
   siblings =
     path:
     let
+      name = lib.concatStringsSep "." path;
+      input = lib.head (lib.splitString "#" name);
+      flake = inputsCtx.inputs.${input} or { };
+      ofInput = safe [ ] (
+        map (n: "${input}#${n}") (builtins.attrNames (flake.packages.${pkgs.stdenv.hostPlatform.system} or { }))
+      );
       parent = lib.init path;
       set = if parent == [ ] then pkgs else (resolve parent).value or null;
     in
-    if builtins.isAttrs set && !lib.isDerivation set then
+    if lib.hasInfix "#" name then
+      ofInput
+    else if builtins.isAttrs set && !lib.isDerivation set then
       map (n: lib.concatStringsSep "." (parent ++ [ n ])) (builtins.attrNames set)
     else
       [ ];
@@ -138,6 +164,8 @@ let
         if builtins.isList l then lib.concatStringsSep ", " (builtins.filter builtins.isString (map one l)) else one l
       );
       mainProgram = safe null (meta.mainProgram or null);
+      # What `lnix install --with` may set: the arguments of `.override`.
+      overrides = safe [ ] (if v ? override then builtins.attrNames (lib.functionArgs v.override) else [ ]);
       recipe = recipeInfo (findRecipe name);
     };
 in

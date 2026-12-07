@@ -1,0 +1,5 @@
+system.stateVersion = "26.05"
+boot.isContainer = true
+
+[lightnix]
+packages = ["ibus-engines.mozc"]

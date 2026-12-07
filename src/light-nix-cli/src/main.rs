@@ -15,7 +15,11 @@ use light_nix_core::schema::stats::Stats;
 
 #[macro_use]
 mod render;
+mod fresh;
+mod history;
+mod inputs;
 mod manage;
+mod migrate;
 mod options;
 mod query;
 mod search;
@@ -35,7 +39,9 @@ struct Cli {
 enum Command {
     /// Set up a NixOS configuration directory (/etc/nixos) for LightNix,
     /// with `--user` your home-manager configuration, or with `--project` a
-    /// development shell in the working directory
+    /// development shell in the working directory. Where there is no
+    /// configuration yet (installing NixOS: `lnix init --root /mnt`), a new
+    /// one is written with its settings in lightnix.toml
     Init {
         #[command(flatten)]
         target: manage::Target,
@@ -56,6 +62,8 @@ enum Command {
         /// Do not ask for confirmation
         #[arg(short, long)]
         yes: bool,
+        #[command(flatten)]
+        fresh: manage::FreshArgs,
     },
     /// Install packages: add them to lightnix.toml and rebuild
     Install {
@@ -64,6 +72,8 @@ enum Command {
         /// nixpkgs if need be (found with nixhub.io, pinned in lnix.lock)
         #[arg(required = true)]
         packages: Vec<String>,
+        #[command(flatten)]
+        how: manage::InstallHow,
         #[command(flatten)]
         target: manage::Target,
         #[command(flatten)]
@@ -181,6 +191,40 @@ enum Command {
         #[arg(short, long)]
         yes: bool,
     },
+    /// Move the settings of configuration.nix (with --user home.nix) that
+    /// are written out literally to lightnix.toml, checking that the
+    /// configuration stays the same
+    Migrate {
+        /// Only show what would move
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        target: manage::Target,
+        #[command(flatten)]
+        rebuild: manage::Rebuild,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Show the changes lnix made to the configuration, newest first
+    History {
+        /// Show at most this many changes (0: all)
+        #[arg(short = 'n', long, default_value_t = 10)]
+        limit: usize,
+        #[command(flatten)]
+        target: manage::Target,
+    },
+    /// Go back to the configuration before the last change (or as entry ID
+    /// of `lnix history` has it) and rebuild; repeat to go further back
+    Rollback {
+        /// The entry of `lnix history` to go back to
+        id: Option<u32>,
+        #[command(flatten)]
+        target: manage::Target,
+        #[command(flatten)]
+        rebuild: manage::Rebuild,
+        #[arg(short, long)]
+        yes: bool,
+    },
     /// Enter the development shell of the project, or run a command in it:
     /// `lnix shell -- cargo build`
     Shell {
@@ -212,6 +256,10 @@ enum Command {
     /// Find options
     #[command(subcommand)]
     Option(OptionCommand),
+    /// Flakes to take packages and modules from, without editing flake.nix:
+    /// `lnix input add ags github:aylur/ags`, then `lnix install ags#agsFull`
+    #[command(subcommand)]
+    Input(InputCommand),
     /// The option schema of lightnix.toml for editors, and schema tooling
     #[command(subcommand)]
     Schema(SchemaCommand),
@@ -235,6 +283,53 @@ enum OptionCommand {
         json: bool,
         #[command(flatten)]
         target: manage::Target,
+    },
+}
+
+#[derive(Subcommand)]
+enum InputCommand {
+    /// Add a flake (or change its URL), locked in lnix.lock
+    Add {
+        /// The name its packages are installed with: `<name>#<package>`
+        name: String,
+        /// Flake reference, e.g. `github:aylur/ags`
+        url: String,
+        /// Import this module of the flake (`nixosModules.<name>`, for
+        /// --user `homeManagerModules.<name>`); repeatable
+        #[arg(long = "module", value_name = "NAME")]
+        modules: Vec<String>,
+        #[command(flatten)]
+        target: manage::Target,
+        #[command(flatten)]
+        rebuild: manage::Rebuild,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Remove flakes
+    Remove {
+        #[arg(required = true)]
+        names: Vec<String>,
+        #[command(flatten)]
+        target: manage::Target,
+        #[command(flatten)]
+        rebuild: manage::Rebuild,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// List the flakes and the revisions they are locked at
+    List {
+        #[command(flatten)]
+        target: manage::Target,
+    },
+    /// Lock flakes (all by default) at their latest revisions, and rebuild
+    Update {
+        names: Vec<String>,
+        #[command(flatten)]
+        target: manage::Target,
+        #[command(flatten)]
+        rebuild: manage::Rebuild,
+        #[arg(short, long)]
+        yes: bool,
     },
 }
 
@@ -334,6 +429,7 @@ fn run(command: Command) -> anyhow::Result<()> {
             rev,
             primary_user,
             yes,
+            fresh,
         } => manage::init(manage::InitArgs {
             target,
             project,
@@ -341,13 +437,15 @@ fn run(command: Command) -> anyhow::Result<()> {
             rev,
             primary_user,
             yes,
+            fresh,
         }),
         Command::Install {
             packages,
+            how,
             target,
             rebuild,
             yes,
-        } => manage::install(target, packages, rebuild, yes),
+        } => manage::install(target, packages, how, rebuild, yes),
         Command::Remove {
             packages,
             target,
@@ -387,6 +485,19 @@ fn run(command: Command) -> anyhow::Result<()> {
             rebuild,
             yes,
         } => manage::update(target, channel, rebuild, yes),
+        Command::Migrate {
+            dry_run,
+            target,
+            rebuild,
+            yes,
+        } => migrate::migrate(target, rebuild, dry_run, yes),
+        Command::History { limit, target } => history::list(target, limit),
+        Command::Rollback {
+            id,
+            target,
+            rebuild,
+            yes,
+        } => history::rollback(target, id, rebuild, yes),
         Command::Shell { pure, command, target } => manage::shell(target, pure, command),
         Command::Search {
             terms,
@@ -405,6 +516,27 @@ fn run(command: Command) -> anyhow::Result<()> {
             json,
             target,
         }) => options::search(target, terms, limit, json),
+        Command::Input(InputCommand::Add {
+            name,
+            url,
+            modules,
+            target,
+            rebuild,
+            yes,
+        }) => inputs::add(target, &name, &url, modules, rebuild, yes),
+        Command::Input(InputCommand::Remove {
+            names,
+            target,
+            rebuild,
+            yes,
+        }) => inputs::remove(target, names, rebuild, yes),
+        Command::Input(InputCommand::List { target }) => inputs::list(target),
+        Command::Input(InputCommand::Update {
+            names,
+            target,
+            rebuild,
+            yes,
+        }) => inputs::update(target, names, rebuild, yes),
         Command::Schema(command) => schema(command),
         Command::Recipe(command) => recipe(command),
     }

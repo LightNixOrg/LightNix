@@ -21,6 +21,7 @@ in
       userRecipes = toml'.userRecipes files;
     })
     (toml'.versions lock)
+    (toml'.inputs files lock [ "nixosModules" ])
   ]
   ++ map toml'.module files;
 }

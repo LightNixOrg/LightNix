@@ -25,6 +25,20 @@ in
     ];
   };
 
+  # The flakes of `lightnix.inputs` (./inputs.nix), as the module argument
+  # `lightnixInputs`, and the modules of theirs to import, found in the
+  # first of the attributes `sets` a flake has.
+  inputs =
+    files: lock: sets:
+    let
+      inputs = import ./inputs.nix { inherit files lock; };
+    in
+    {
+      _file = ./toml.nix;
+      imports = inputs.modules sets;
+      _module.args.lightnixInputs = inputs.flakes;
+    };
+
   # The definitions of one file; several files merge like any other modules.
   module = file: {
     _file = file;
@@ -35,6 +49,7 @@ in
           options,
           pkgs,
           lightnixVersions,
+          lightnixInputs,
           ...
         }:
         let
@@ -45,6 +60,7 @@ in
             inherit pkgs;
             baseDir = dirOf file;
             versions = lightnixVersions;
+            inputs = lightnixInputs;
           }) options (read file);
         }
       )

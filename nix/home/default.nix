@@ -20,6 +20,10 @@ in
       userRecipes = toml'.userRecipes files;
     })
     (toml'.versions lock)
+    (toml'.inputs files lock [
+      "homeManagerModules"
+      "homeModules"
+    ])
   ]
   ++ map toml'.module files;
 }

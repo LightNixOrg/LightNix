@@ -1,7 +1,8 @@
 //! `lnix.lock`: the nixpkgs revision a non-flake configuration is built with,
 //! the home-manager revision of a home-manager configuration, and the
 //! packages pinned at a version (`nodejs@20.15.1`, see `nix/lib/versions.nix`).
-//! A flake's lock has only the packages: flake.lock pins the rest.
+//! It also pins the flakes of `lightnix.inputs` (`lnix input add`), in a
+//! flake too. A flake's lock has no nixpkgs: flake.lock pins it.
 
 use std::collections::BTreeMap;
 
@@ -25,6 +26,24 @@ pub struct Lock {
     /// those of other systems are not.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<Pin>,
+    /// The flakes of `lightnix.inputs`, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<String, InputPin>,
+}
+
+/// A flake of `lightnix.inputs` at the revision lnix locked it at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputPin {
+    /// The flake reference of lightnix.toml, e.g. `github:aylur/ags`.
+    pub url: String,
+    /// The locked reference `builtins.getFlake` is given, with its revision
+    /// and `narHash`.
+    pub locked: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    /// Unix time of the revision.
+    #[serde(rename = "lastModified", default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<u64>,
 }
 
 /// Where a package pinned at a version comes from: an attribute of the
@@ -86,11 +105,12 @@ impl Lock {
             home_manager: None,
             packages: BTreeMap::new(),
             sources: Vec::new(),
+            inputs: BTreeMap::new(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.nixpkgs.is_none() && self.home_manager.is_none() && self.packages.is_empty()
+        self.nixpkgs.is_none() && self.home_manager.is_none() && self.packages.is_empty() && self.inputs.is_empty()
     }
 
     pub fn source(&self, rev: &str) -> Option<&Pin> {
@@ -124,6 +144,7 @@ impl Lock {
                  # and home-manager to that of the matching release branch"
             }
             (Some(_), None) => "# `lnix update` moves nixpkgs to the latest revision of `channel`",
+            _ if !self.inputs.is_empty() => "# flake.lock pins nixpkgs; this file pins packages at versions and inputs",
             _ => "# flake.lock pins nixpkgs; this file pins packages at versions",
         };
         format!("# Managed by lnix; commit it with your configuration.\n{update}.\n\n{body}")

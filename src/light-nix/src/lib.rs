@@ -1,4 +1,6 @@
 pub mod bundle;
+pub mod history;
+pub mod inputs;
 pub mod nix;
 pub mod nixhub;
 pub mod nixpkgs;

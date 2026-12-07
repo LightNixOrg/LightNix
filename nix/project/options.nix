@@ -14,6 +14,14 @@ in
                 type = types.str;
                 description = "Attribute path of the package in nixpkgs.";
               };
+              options.override = mkOption {
+                type = types.attrsOf types.anything;
+                default = { };
+                description = ''
+                  Arguments of the package's `.override`, as
+                  `lnix install --with variant=mocha` sets them.
+                '';
+              };
             }
           )
         );
@@ -25,6 +33,26 @@ in
         ];
         description = ''
           Packages available in the shell, as attribute paths into nixpkgs.
+        '';
+      };
+
+      inputs = mkOption {
+        type = types.attrsOf (
+          types.submodule {
+            options = {
+              url = mkOption {
+                type = types.str;
+                example = "github:aylur/ags";
+                description = "Flake reference of the input; lnix.lock pins its revision.";
+              };
+            };
+          }
+        );
+        default = { };
+        description = ''
+          Flakes to take packages from, added with
+          `lnix input add <name> <url>`. Their packages are written
+          `<name>#<package>`, e.g. `ags#agsFull`.
         '';
       };
 

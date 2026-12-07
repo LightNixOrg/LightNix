@@ -24,3 +24,7 @@ shel = "bash"
 
 [time]
 timeZone = "Asia/Tokyo"
+
+[environment.sessionVariables]
+GOOD = "${pkgs.openssl.dev}/lib/pkgconfig"
+BAD = "${pkgs.opensssl}/lib"

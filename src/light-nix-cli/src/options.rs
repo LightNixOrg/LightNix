@@ -427,6 +427,7 @@ pub fn switch(target: Target, names: Vec<String>, on: bool, rebuild: Rebuild) ->
     let system = target.system()?;
     let (_, mut config) = system.read_config()?;
     manage::announce_project(&system);
+    manage::refresh_bundle(&system)?;
     let Some(schema) = load_schema(&system) else {
         bail!("lnix finds modules in the option schema, which there is none of; `lnix schema write` writes it");
     };

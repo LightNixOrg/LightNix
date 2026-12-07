@@ -8,6 +8,8 @@
 #   - "./foo" or "../foo" where a path is expected is relative to the TOML file
 #   - per-option hints (./hints.toml) cover types that say nothing useful,
 #     e.g. `boot.kernelPackages` is `raw` but really a pkgs attribute
+#   - "${pkgs.<attribute path>}" in a string is the store path of that
+#     package: "${pkgs.openssl.dev}/lib/pkgconfig"
 # A value that already fits the type as written is never converted.
 #
 # Only attribute *values* are inspected through `options`; attribute names are
@@ -147,20 +149,78 @@ let
 
   # lnix matches this message to point at the value (light-nix-core
   # explain.rs); keep the wording in step.
-  # `name@version` is a package pinned at a version (./versions.nix).
+  # `name@version` is a package pinned at a version (./versions.nix),
+  # `input#name` a package of a flake of `lightnix.inputs` (./inputs.nix).
   lookup =
     ctx: name:
-    if lib.hasInfix "@" name then
+    if lib.hasInfix "#" name then
+      inputPackage ctx name
+    else if lib.hasInfix "@" name then
       ctx.versions (showPath ctx) name
     else
       lib.attrByPath (lib.splitString "." (lib.removePrefix "pkgs." name)) (throw
         "lightnix: `${showPath ctx}`: `${name}` is not an attribute of nixpkgs"
       ) ctx.pkgs;
 
+  # `ags#agsFull`: packages.<system>.agsFull (or legacyPackages) of the input
+  # `ags`; `ags#` is its default package.
+  inputPackage =
+    ctx: name:
+    let
+      parts = builtins.match "([^#]+)#(.*)" name;
+      input = builtins.elemAt parts 0;
+      attr = if builtins.elemAt parts 1 == "" then "default" else builtins.elemAt parts 1;
+      path = lib.splitString "." attr;
+      system = ctx.pkgs.stdenv.hostPlatform.system;
+      flake =
+        ctx.inputs.${input}
+          or (throw "lightnix: `${showPath ctx}`: `${name}`: there is no input `${input}`; `lnix input add ${input} <url>` adds it");
+      missing = throw "lightnix: `${showPath ctx}`: `${name}`: input `${input}` has no package `${attr}` for ${system}";
+    in
+    lib.attrByPath path (lib.attrByPath path missing (flake.legacyPackages.${system} or { })) (
+      flake.packages.${system} or { }
+    );
+
+  # An entry of `lightnix.packages`: a name, or `{ name; override; }` for the
+  # package with these arguments of `.override` (`lnix install --with`).
+  packageEntry =
+    ctx: entry:
+    let
+      name = if isString entry then entry else entry.name;
+      package = lookup ctx name;
+      override = if isString entry then { } else entry.override or { };
+    in
+    if override == { } then
+      package
+    else
+      (package.override or (throw "lightnix: `${showPath ctx}`: `${name}` cannot be overridden: it has no `.override`"))
+        override;
+
+  # The attribute paths of `${pkgs.<path>}` in a string, which stand for
+  # the store paths of those packages.
+  storeReference = "[$][{]pkgs[.]([A-Za-z0-9_.+-]+)[}]";
+  references = s: map builtins.head (builtins.filter isList (builtins.split storeReference s));
+  interpolate =
+    ctx: s:
+    if !lib.hasInfix "\${pkgs." s then
+      s
+    else
+      lib.concatMapStrings (part: if isString part then part else toString (lookup ctx (builtins.head part))) (
+        builtins.split storeReference s
+      );
+
+  # A pkgs hint on a list option applies to its elements.
   decodeHint =
     ctx: hint: value:
     if hint.kind == "pkgs" then
-      (if isString value then lookup ctx value else value)
+      (
+        if isString value then
+          lookup ctx value
+        else if isList value then
+          map (v: if isString v then lookup (child ctx "*") v else v) value
+        else
+          value
+      )
     else
       throw "lightnix: unknown hint kind `${hint.kind}` for `${showPath ctx}`";
 
@@ -193,7 +253,7 @@ let
     else if name == "attrTag" then
       (if isAttrs value then decodeOptions ctx (type.getSubOptions ctx.path) value else value)
     else
-      value;
+      (if isString value then interpolate ctx value else value);
 
   decodeSubmodule =
     ctx: type: value:
@@ -249,11 +309,14 @@ in
     lookup
     mapOptions
     pickBranch
+    packageEntry
+    references
     ;
 
   # `wrap option value` post-processes every decoded option value, including
   # options inside submodules (used by recipes to lower priorities).
-  # `versions` resolves `name@version` (./versions.nix, with lnix.lock).
+  # `versions` resolves `name@version` (./versions.nix, with lnix.lock),
+  # `inputs` are the flakes of `lightnix.inputs` (./inputs.nix).
   context =
     {
       pkgs,
@@ -261,6 +324,7 @@ in
       path ? [ ],
       wrap ? _: value: value,
       versions ? import ./versions.nix { inherit lib pkgs; },
+      inputs ? { },
     }:
     {
       inherit
@@ -269,6 +333,7 @@ in
         path
         wrap
         versions
+        inputs
         ;
     };
 

@@ -60,6 +60,7 @@ let
     inherit lib lock;
     pkgs = imported;
   };
+  inputs = (import ../lib/inputs.nix { inherit files lock; }).flakes;
 
   tomlModule = file: {
     _file = file;
@@ -71,7 +72,7 @@ let
         in
         {
           config = decode.decodeConfig (decode.context {
-            inherit versions;
+            inherit versions inputs;
             pkgs = imported;
             baseDir = dirOf file;
           }) options (readToml file);
@@ -88,6 +89,7 @@ lib.evalModules {
       _module.args = {
         pkgs = imported;
         lightnixVersions = versions;
+        lightnixInputs = inputs;
       };
     }
   ]

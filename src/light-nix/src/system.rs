@@ -92,7 +92,7 @@ pub enum SystemError {
 }
 
 impl SystemError {
-    fn io(path: &Path, source: io::Error) -> Self {
+    pub(crate) fn io(path: &Path, source: io::Error) -> Self {
         if source.kind() == io::ErrorKind::PermissionDenied {
             SystemError::PermissionDenied(path.to_owned())
         } else {
@@ -239,6 +239,9 @@ pub struct PackageInfo {
     pub homepage: Option<String>,
     pub license: Option<String>,
     pub main_program: Option<String>,
+    /// The arguments `.override` takes (`lnix install --with`).
+    #[serde(default)]
+    pub overrides: Vec<String>,
     pub recipe: Option<RecipeInfo>,
 }
 
@@ -572,14 +575,16 @@ impl System {
         };
         let entry = bundle.join("cli/packages.nix");
         let names = serde_json::to_string(names).expect("strings serialize");
-        let output = nix.eval_with(
-            &entry,
-            &[
-                ("scope", Arg::Str(self.scope.name())),
-                ("toml", Arg::Path(&config)),
-                ("names", Arg::Str(&names)),
-            ],
-        )?;
+        let lock = self.lock_path();
+        let mut args = vec![
+            ("scope", Arg::Str(self.scope.name())),
+            ("toml", Arg::Path(&config)),
+            ("names", Arg::Str(&names)),
+        ];
+        if lock.is_file() {
+            args.push(("lock", Arg::Path(&lock)));
+        }
+        let output = nix.eval_with_options(&entry, &args, &self.input_args(true))?;
         Ok(serde_json::from_slice(&output).map_err(NixError::from)?)
     }
 
@@ -597,6 +602,7 @@ impl System {
         let mut command = if self.scope == Scope::Project {
             let mut command = Command::new("nix-instantiate");
             let shell = self.shell_expr(nixpkgs);
+            command.args(self.input_args(true));
             command.args(["--eval", "--expr", &format!("({shell}).drvPath")]);
             command
         } else if self.scope == Scope::Home && self.is_flake() {
@@ -608,6 +614,7 @@ impl System {
         } else if self.scope == Scope::Home {
             let mut command = Command::new("nix-instantiate");
             let home = self.home_expr(nixpkgs)?;
+            command.args(self.input_args(true));
             command.args(["--eval", "--expr", &format!("({home}).activationPackage.drvPath")]);
             command
         } else if self.is_flake() {
@@ -626,6 +633,7 @@ impl System {
                 Some(path) => nix_path_expr(&path.join("nixos")),
                 None => "<nixpkgs/nixos>".to_owned(),
             };
+            command.args(self.input_args(true));
             command.args(["--eval", "--expr", &format!("(import ({nixos}) {{ }}).system.drvPath")]);
             command.args(self.nix_path_args(nixpkgs));
             command
@@ -693,30 +701,7 @@ impl System {
     /// "package", "name": ...}`), as in the schema; deep values are cut off
     /// (`{"_lnix": "more"}`).
     pub fn option_value(&self, path: &[&str]) -> Result<Option<serde_json::Value>, SystemError> {
-        self.ensure_initialized()?;
-        let nixpkgs = self.nixpkgs()?;
-        let flake = |dir: &Path| format!("(builtins.getFlake {})", nix_string(&absolute(dir).to_string_lossy()));
-        let config = match (self.scope, self.flake_configuration()?) {
-            (Scope::Nixos, Some((dir, host))) => {
-                format!("{}.nixosConfigurations.{}.config", flake(&dir), nix_string(&host))
-            }
-            (Scope::Home, Some((dir, name))) => {
-                format!("{}.homeConfigurations.{}.config", flake(&dir), nix_string(&name))
-            }
-            (Scope::Home, None) => format!("({}).config", self.home_expr(nixpkgs.as_deref())?),
-            (Scope::Project, _) => {
-                let path = |path: &Path| format!("({})", nix_path_expr(&absolute(path)));
-                let lock = self.lock_path();
-                format!(
-                    "(import {} {{ files = [ {} ]; nixpkgs = {}; lock = {}; }}).config",
-                    path(&self.bundle_dir().join("project/eval.nix")),
-                    path(&self.config_path()),
-                    nixpkgs.as_deref().map_or_else(|| "null".to_owned(), path),
-                    if lock.is_file() { path(&lock) } else { "null".to_owned() },
-                )
-            }
-            (Scope::Nixos, None) => "(import <nixpkgs/nixos> { }).config".to_owned(),
-        };
+        let config = self.config_expr()?;
         let path = serde_json::to_string(path).expect("strings serialize");
         let expr = format!(
             r#"
@@ -759,8 +744,69 @@ if found ? value then {{ value = show 0 found.value; }} else {{ }}
 "#,
             path = nix_string(&path),
         );
+        let mut result = self.eval_config(&expr)?;
+        Ok(result.get_mut("value").map(serde_json::Value::take))
+    }
+
+    /// The values of the options at `paths`, to compare configurations
+    /// (`lnix migrate`): packages are `{ "_drv": <out path> }`, values that
+    /// fail to evaluate `{ "_lnix": "error" }`, options without a value
+    /// `{ "_lnix": "unset" }`.
+    pub fn fingerprint(&self, paths: &[Vec<String>]) -> Result<Vec<serde_json::Value>, SystemError> {
+        let config = self.config_expr()?;
+        let paths = serde_json::to_string(paths).expect("strings serialize");
+        let expr = format!(
+            r#"
+let
+  config = {config};
+  get = builtins.foldl' (
+    found: key:
+    if found ? value && builtins.isAttrs found.value && found.value ? ${{key}} then
+      {{ value = found.value.${{key}}; }}
+    else
+      {{ }}
+  ) {{ value = config; }};
+  show =
+    depth: v:
+    let
+      r = builtins.tryEval v;
+      x = r.value;
+      isPackage = (builtins.tryEval (builtins.isAttrs x && x.type or null == "derivation")).value;
+      out = builtins.tryEval (toString x.outPath);
+    in
+    if !r.success then
+      {{ _lnix = "error"; }}
+    else if builtins.isFunction x then
+      {{ _lnix = "function"; }}
+    else if builtins.isPath x then
+      toString x
+    else if isPackage then
+      {{ _drv = if out.success then out.value else "?"; }}
+    else if (builtins.isAttrs x || builtins.isList x) && depth >= 8 then
+      {{ _lnix = "deep"; }}
+    else if builtins.isAttrs x then
+      builtins.mapAttrs (_: show (depth + 1)) x
+    else if builtins.isList x then
+      map (show (depth + 1)) x
+    else
+      x;
+in
+map (path: let found = get path; in if found ? value then show 0 found.value else {{ _lnix = "unset"; }}) (
+  builtins.fromJSON {paths}
+)
+"#,
+            paths = nix_string(&paths),
+        );
+        let result = self.eval_config(&expr)?;
+        Ok(serde_json::from_value(result).map_err(NixError::from)?)
+    }
+
+    /// Evaluates `expr`, which uses [`System::config_expr`], to JSON.
+    fn eval_config(&self, expr: &str) -> Result<serde_json::Value, SystemError> {
+        let nixpkgs = self.nixpkgs()?;
         let mut command = crate::nix::instantiate();
-        command.args(["--eval", "--strict", "--json", "--expr", &expr]);
+        command.args(self.input_args(true));
+        command.args(["--eval", "--strict", "--json", "--expr", expr]);
         if self.scope == Scope::Nixos && !self.is_flake() {
             command.args(self.nix_path_args(nixpkgs.as_deref()));
         }
@@ -768,8 +814,36 @@ if found ? value then {{ value = show 0 found.value; }} else {{ }}
         if !output.status.success() {
             return Err(NixError::Eval(crate::nix::last_error_line(&output.stderr)).into());
         }
-        let mut result: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(NixError::from)?;
-        Ok(result.get_mut("value").map(serde_json::Value::take))
+        Ok(serde_json::from_slice(&output.stdout).map_err(NixError::from)?)
+    }
+
+    /// A Nix expression for the `config` of the configuration.
+    fn config_expr(&self) -> Result<String, SystemError> {
+        self.ensure_initialized()?;
+        let nixpkgs = self.nixpkgs()?;
+        let flake = |dir: &Path| format!("(builtins.getFlake {})", nix_string(&absolute(dir).to_string_lossy()));
+        let config = match (self.scope, self.flake_configuration()?) {
+            (Scope::Nixos, Some((dir, host))) => {
+                format!("{}.nixosConfigurations.{}.config", flake(&dir), nix_string(&host))
+            }
+            (Scope::Home, Some((dir, name))) => {
+                format!("{}.homeConfigurations.{}.config", flake(&dir), nix_string(&name))
+            }
+            (Scope::Home, None) => format!("({}).config", self.home_expr(nixpkgs.as_deref())?),
+            (Scope::Project, _) => {
+                let path = |path: &Path| format!("({})", nix_path_expr(&absolute(path)));
+                let lock = self.lock_path();
+                format!(
+                    "(import {} {{ files = [ {} ]; nixpkgs = {}; lock = {}; }}).config",
+                    path(&self.bundle_dir().join("project/eval.nix")),
+                    path(&self.config_path()),
+                    nixpkgs.as_deref().map_or_else(|| "null".to_owned(), path),
+                    if lock.is_file() { path(&lock) } else { "null".to_owned() },
+                )
+            }
+            (Scope::Nixos, None) => "(import <nixpkgs/nixos> { }).config".to_owned(),
+        };
+        Ok(config)
     }
 
     /// A Nix expression for the project's development shell.
@@ -867,6 +941,7 @@ if found ? value then {{ value = show 0 found.value; }} else {{ }}
         self.ensure_initialized()?;
         let nixpkgs = self.nixpkgs()?;
         let mut shell = Command::new("nix-shell");
+        shell.args(self.input_args(false));
         shell.arg("--expr").arg(self.shell_expr(nixpkgs.as_deref()));
         if pure {
             shell.arg("--pure");
@@ -942,6 +1017,7 @@ if found ? value then {{ value = show 0 found.value; }} else {{ }}
         let mut command = match self.scope {
             Scope::Project => {
                 let mut command = Command::new("nix-build");
+                command.args(self.input_args(false));
                 let shell = self.shell_expr(nixpkgs.as_deref());
                 command.args(["--no-out-link", "--expr", &format!("({shell}).inputDerivation")]);
                 if action == Action::DryBuild {
@@ -960,6 +1036,7 @@ if found ? value then {{ value = show 0 found.value; }} else {{ }}
                 if self.is_flake() {
                     command.arg("--flake").arg(absolute(&self.dir));
                 } else {
+                    command.args(self.input_args(false));
                     command.args(self.nix_path_args(nixpkgs.as_deref()));
                 }
                 command
@@ -988,6 +1065,29 @@ if found ? value then {{ value = show 0 found.value; }} else {{ }}
 
     /// The command that builds the activation package of the home
     /// configuration, printing its store path.
+    /// Arguments for Nix commands outside of a flake when lightnix.toml has
+    /// inputs (`nix/lib/inputs.nix`): `builtins.getFlake` needs the flakes
+    /// feature, and evaluating with `eval` (`--eval`) the store to be written,
+    /// as the flakes' sources are copied into it.
+    fn input_args(&self, eval: bool) -> Vec<&'static str> {
+        if !self.has_inputs() {
+            return Vec::new();
+        }
+        let mut args = vec!["--option", "extra-experimental-features", "nix-command flakes"];
+        if eval {
+            args.push("--read-write-mode");
+        }
+        args
+    }
+
+    fn has_inputs(&self) -> bool {
+        std::fs::read_to_string(self.config_path())
+            .ok()
+            .and_then(|text| Config::parse(&text).ok())
+            .and_then(|config| config.inputs().ok())
+            .is_some_and(|inputs| !inputs.is_empty())
+    }
+
     fn home_build_command(&self, nixpkgs: Option<&Path>) -> Result<Command, SystemError> {
         if self.is_flake() {
             let mut command = Command::new("nix");
@@ -998,6 +1098,7 @@ if found ? value then {{ value = show 0 found.value; }} else {{ }}
             Ok(command)
         } else {
             let mut command = Command::new("nix-build");
+            command.args(self.input_args(false));
             let home = self.home_expr(nixpkgs)?;
             command.args(["--no-out-link", "--expr", &format!("({home}).activationPackage")]);
             Ok(command)

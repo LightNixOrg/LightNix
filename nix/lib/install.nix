@@ -15,6 +15,7 @@
   lib,
   pkgs,
   lightnixVersions,
+  lightnixInputs,
   ...
 }:
 let
@@ -87,6 +88,7 @@ let
     inherit pkgs;
     baseDir = recipeDir;
     versions = lightnixVersions;
+    inputs = lightnixInputs;
     path = [
       "lightnix"
       "packages"
@@ -102,7 +104,7 @@ let
     map (
       target:
       lib.setAttrByPath (splitString "." target) (
-        map (e: decode.lookup packageCtx e.name) (filter (e: installTarget e == target) entries)
+        map (decode.packageEntry packageCtx) (filter (e: installTarget e == target) entries)
       )
     ) targets;
 
@@ -161,6 +163,7 @@ let
         inherit pkgs;
         baseDir = recipeDir;
         versions = lightnixVersions;
+        inputs = lightnixInputs;
         wrap = priority;
       };
     in

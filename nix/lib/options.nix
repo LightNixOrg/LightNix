@@ -28,6 +28,18 @@ in
                   {option}`${defaultInstall}` without a recipe.
                 '';
               };
+              override = mkOption {
+                type = types.attrsOf types.anything;
+                default = { };
+                example = {
+                  variant = "mocha";
+                  accents = [ "blue" ];
+                };
+                description = ''
+                  Arguments of the package's `.override`, as
+                  `lnix install --with variant=mocha` sets them.
+                '';
+              };
             };
           }
         )
@@ -61,6 +73,36 @@ in
             to {option}`home.packages` unless a recipe of
             {option}`lightnix.recipes` says otherwise.
           '';
+    };
+
+    inputs = mkOption {
+      type = types.attrsOf (
+        types.submodule {
+          options = {
+            url = mkOption {
+              type = types.str;
+              example = "github:aylur/ags";
+              description = "Flake reference of the input; lnix.lock pins its revision.";
+            };
+            modules = mkOption {
+              type = types.listOf types.str;
+              default = [ ];
+              example = [ "default" ];
+              description = ''
+                Modules of the flake to import, by their names in its
+                `nixosModules` (NixOS) or `homeManagerModules` / `homeModules`
+                (home-manager).
+              '';
+            };
+          };
+        }
+      );
+      default = { };
+      description = ''
+        Flakes to take packages (and modules) from, added with
+        `lnix input add <name> <url>`. Their packages are written
+        `<name>#<package>`, e.g. `ags#agsFull`.
+      '';
     };
 
     allowUnfree = mkOption {

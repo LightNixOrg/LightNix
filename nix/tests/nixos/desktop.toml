@@ -1,0 +1,23 @@
+system.stateVersion = "26.05"
+boot.isContainer = true
+
+[environment.sessionVariables]
+PKG_CONFIG_PATH = "${pkgs.openssl.dev}/lib/pkgconfig"
+PLAIN = "$HOME/bin:${HOME}"
+
+[lightnix]
+packages = [
+  "fcitx5-mozc",
+  "qt6Packages.fcitx5-configtool",
+  "pipewire",
+  "zsh-autosuggestions",
+  "zsh-powerlevel10k",
+  "ly",
+  "udisks",
+  "networkmanager",
+  { name = "catppuccin-gtk", override = { accents = ["blue"], variant = "mocha" } },
+]
+primaryUser = "alice"
+
+[users.users.alice]
+isNormalUser = true

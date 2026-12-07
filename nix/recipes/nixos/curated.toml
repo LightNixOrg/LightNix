@@ -87,3 +87,164 @@ match = [
   "udev-gothic-nf",
   "vista-fonts",
 ]
+
+# Input methods. Engines are addons of the input method framework rather than
+# programs of their own: `lnix install fcitx5-mozc` sets up fcitx5 with Mozc.
+
+[fcitx5]
+description = "The fcitx5 input method framework; install engines such as fcitx5-mozc to type with them"
+match = ["fcitx5", "qt6Packages.fcitx5-with-addons"]
+install = false
+set.i18n.inputMethod.enable = true
+set.i18n.inputMethod.type = "fcitx5"
+
+[fcitx5-addon]
+description = "An addon (engine) of the fcitx5 input method framework, which is set up for it"
+matchRegex = ["fcitx5-.+", "(qt6Packages|kdePackages|libsForQt5)\\.fcitx5-.+"]
+install = false
+set.i18n.inputMethod.enable = true
+set.i18n.inputMethod.type = "fcitx5"
+set.i18n.inputMethod.fcitx5.addons = ["${package}"]
+
+[ibus-engine]
+description = "An engine of the ibus input method framework, which is set up for it"
+matchRegex = ["ibus-engines\\..+"]
+install = false
+set.i18n.inputMethod.enable = true
+set.i18n.inputMethod.type = "ibus"
+set.i18n.inputMethod.ibus.engines = ["${package}"]
+
+# Sound.
+
+[pipewire]
+description = "PipeWire as the sound server, also for ALSA, PulseAudio and 32-bit programs, with realtime scheduling"
+match = ["pipewire"]
+install = false
+set.services.pipewire.enable = true
+set.services.pipewire.alsa.enable = true
+set.services.pipewire.alsa.support32Bit = true
+set.services.pipewire.pulse.enable = true
+set.security.rtkit.enable = true
+
+[pulseaudio]
+description = "PulseAudio as the sound server, with realtime scheduling"
+match = ["pulseaudio"]
+install = false
+set.services.pulseaudio.enable = true
+set.security.rtkit.enable = true
+
+# zsh plugins, loaded for every interactive zsh.
+
+[zsh-autosuggestions]
+description = "Suggests commands from history as you type, in every interactive zsh"
+match = ["zsh-autosuggestions"]
+install = false
+set.programs.zsh.enable = true
+set.programs.zsh.autosuggestions.enable = true
+
+[zsh-syntax-highlighting]
+description = "Highlights commands as you type them, in every interactive zsh"
+match = ["zsh-syntax-highlighting"]
+install = false
+set.programs.zsh.enable = true
+set.programs.zsh.syntaxHighlighting.enable = true
+
+[zsh-powerlevel10k]
+description = "The powerlevel10k prompt for every interactive zsh; `p10k configure` sets it up"
+match = ["zsh-powerlevel10k"]
+set.programs.zsh.enable = true
+set.programs.zsh.promptInit = """
+source ${pkgs.${package}}/share/zsh-powerlevel10k/powerlevel10k.zsh-theme
+[[ ! -f ~/.p10k.zsh ]] || source ~/.p10k.zsh"""
+
+# Display managers: the login screen.
+
+[ly]
+description = "The ly login screen, on the console"
+match = ["ly"]
+install = false
+set.services.displayManager.ly.enable = true
+
+[sddm]
+description = "The SDDM login screen (of KDE Plasma), running on Wayland"
+match = ["kdePackages.sddm"]
+install = false
+set.services.displayManager.sddm.enable = true
+set.services.displayManager.sddm.wayland.enable = true
+
+[gdm]
+description = "The GDM login screen (of GNOME)"
+match = ["gdm"]
+install = false
+set.services.displayManager.gdm.enable = true
+
+[lightdm]
+description = "The LightDM login screen, with the X server it runs on"
+match = ["lightdm"]
+install = false
+set.services.xserver.enable = true
+set.services.xserver.displayManager.lightdm.enable = true
+
+[cosmic-greeter]
+description = "The login screen of COSMIC"
+match = ["cosmic-greeter"]
+install = false
+set.services.displayManager.cosmic-greeter.enable = true
+
+# Daemons a desktop program is of no use without.
+
+[udisks]
+description = "udisks with its daemon, so that file managers can mount drives"
+match = ["udisks", "udisks2"]
+install = false
+set.services.udisks2.enable = true
+
+[upower]
+description = "UPower with its daemon, for battery status"
+match = ["upower"]
+install = false
+set.services.upower.enable = true
+
+[bluez]
+description = "Bluetooth support with the BlueZ daemon"
+match = ["bluez"]
+install = false
+set.hardware.bluetooth.enable = true
+
+[blueman]
+description = "Blueman, a Bluetooth manager, with Bluetooth support"
+match = ["blueman"]
+install = false
+set.services.blueman.enable = true
+set.hardware.bluetooth.enable = true
+
+[cups]
+description = "Printing with CUPS"
+match = ["cups"]
+install = false
+set.services.printing.enable = true
+
+[networkmanager]
+description = "NetworkManager manages the network connections; the primary user may change them"
+match = ["networkmanager"]
+install = false
+set.networking.networkmanager.enable = true
+set.users.users."${user}".extraGroups = ["networkmanager"]
+
+[gnome-keyring]
+description = "GNOME Keyring with its service, which keeps passwords for programs"
+match = ["gnome-keyring"]
+install = false
+set.services.gnome.gnome-keyring.enable = true
+
+[thunar]
+description = "The Thunar file manager with its plugins and services"
+match = ["thunar", "xfce.thunar"]
+install = false
+set.programs.thunar.enable = true
+
+[kdeconnect]
+description = "KDE Connect, with the firewall open for it"
+match = ["kdePackages.kdeconnect-kde"]
+install = false
+set.programs.kdeconnect.enable = true

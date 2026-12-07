@@ -12,3 +12,5 @@ serde_json.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
 thiserror.workspace = true
+rnix = "0.15"
+rowan = "0.17"

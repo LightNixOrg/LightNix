@@ -1,6 +1,8 @@
 # Evaluation tests for the NixOS integration. Evaluates to the list of failed
 # checks, so an empty list means success:
-#   nix-instantiate --eval --strict nix/tests/nixos --arg nixpkgs <path>
+#   nix-instantiate --eval --strict --read-write-mode --extra-experimental-features "nix-command flakes" \
+#     nix/tests/nixos --arg nixpkgs <path>
+# (read-write: the tests of lightnix.inputs write files and a flake to the store)
 {
   nixpkgs ? <nixpkgs>,
   system ? builtins.currentSystem,
@@ -21,6 +23,33 @@ let
     (builtins.tryEval (evalWith ../versions.lock toml).config.system.build.toplevel.drvPath).success;
 
   basic = eval ./basic.toml;
+  desktop = (eval ./desktop.toml).config;
+
+  # lightnix.inputs with ../input as the flake, locked in a generated lnix.lock.
+  # (without its context: fromTOML takes no strings that refer to the store)
+  inputUrl = "path:" + builtins.unsafeDiscardStringContext "${../input}";
+  inputsToml = builtins.toFile "lightnix.toml" ''
+    system.stateVersion = "26.05"
+    boot.isContainer = true
+    fromInput.enable = true
+    environment.sessionVariables.TOOL = "''${pkgs.hello}"
+
+    [lightnix]
+    packages = ["test#", "test#tool"]
+
+    [lightnix.inputs.test]
+    url = "${inputUrl}"
+    modules = ["default"]
+  '';
+  inputsLock = builtins.toFile "lnix.lock" ''
+    version = 1
+    [inputs.test]
+    url = "${inputUrl}"
+    locked = "${inputUrl}"
+  '';
+  withInputs = (evalWith inputsLock inputsToml).config;
+  unlocked = (evalWith null inputsToml).config;
+  ibus = (eval ./ibus.toml).config;
 
   problems = import ../../cli/check.nix {
     inherit nixpkgs system;
@@ -164,4 +193,61 @@ check "steam recipe enables programs.steam" b.programs.steam.enable
     "hostName"
   ]
 )
-++ check "check: nothing else" (lib.length problems == 9)
+++ check "check: store paths in strings" (
+  found "package" [
+    "environment"
+    "sessionVariables"
+    "BAD"
+  ]
+)
+++ check "check: nothing else" (lib.length problems == 10)
+++ check "fcitx5 engines set up fcitx5" (
+  desktop.i18n.inputMethod.enable
+  && desktop.i18n.inputMethod.type == "fcitx5"
+  && has "fcitx5-mozc" desktop.i18n.inputMethod.fcitx5.addons
+  && has "fcitx5-configtool" desktop.i18n.inputMethod.fcitx5.addons
+  && !has "fcitx5-mozc" desktop.environment.systemPackages
+)
+++ check "ibus engines set up ibus" (
+  ibus.i18n.inputMethod.type == "ibus" && has "ibus-mozc" ibus.i18n.inputMethod.ibus.engines
+)
+++ check "pipewire recipe" (
+  desktop.services.pipewire.pulse.enable
+  && desktop.services.pipewire.alsa.support32Bit
+  && desktop.security.rtkit.enable
+)
+++ check "zsh plugin recipes" (
+  desktop.programs.zsh.autosuggestions.enable
+  && lib.hasInfix (builtins.unsafeDiscardStringContext "${basic.pkgs.zsh-powerlevel10k}/share/zsh-powerlevel10k") (
+    builtins.unsafeDiscardStringContext desktop.programs.zsh.promptInit
+  )
+)
+++ check "a system with the desktop recipes builds" (
+  (builtins.tryEval desktop.system.build.toplevel.drvPath).success
+)
+++ check "packages with override arguments" (
+  lib.elem
+    (basic.pkgs.catppuccin-gtk.override {
+      accents = [ "blue" ];
+      variant = "mocha";
+    }).outPath
+    (map (p: p.outPath) desktop.environment.systemPackages)
+)
+++ check "packages of inputs" (
+  has "from-input" withInputs.environment.systemPackages
+  && has "tool-from-input" withInputs.environment.systemPackages
+)
+++ check "modules of inputs are imported" withInputs.fromInput.enable
+++ check "inputs must be locked" (
+  !(builtins.tryEval (builtins.deepSeq unlocked.environment.systemPackages true)).success
+)
+++ check "service recipes" (
+  desktop.services.displayManager.ly.enable
+  && desktop.services.udisks2.enable
+  && desktop.networking.networkmanager.enable
+  && lib.elem "networkmanager" desktop.users.users.alice.extraGroups
+)
+++ check "\${pkgs.<path>} in strings is a store path, other \${...} are kept" (
+  desktop.environment.sessionVariables.PKG_CONFIG_PATH == "${basic.pkgs.openssl.dev}/lib/pkgconfig"
+  && desktop.environment.sessionVariables.PLAIN == "$HOME/bin:\${HOME}"
+)

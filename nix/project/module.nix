@@ -4,6 +4,7 @@
   lib,
   pkgs,
   lightnixVersions,
+  lightnixInputs,
   ...
 }:
 let
@@ -14,12 +15,12 @@ let
     inherit pkgs;
     baseDir = ./.;
     versions = lightnixVersions;
+    inputs = lightnixInputs;
     path = [
       "lightnix"
       "packages"
     ];
   };
-  nameOf = entry: if builtins.isString entry then entry else entry.name;
   exports = lib.concatStrings (
     lib.mapAttrsToList (
       name: value: "export ${name}=${lib.escapeShellArg (toString value)}\n"
@@ -29,7 +30,7 @@ in
 {
   config.shell = pkgs.mkShell {
     inherit (config) name inputsFrom;
-    packages = map (entry: decode.lookup packageCtx (nameOf entry)) config.lightnix.packages;
+    packages = map (decode.packageEntry packageCtx) config.lightnix.packages;
     shellHook = exports + config.shellHook;
   };
 }

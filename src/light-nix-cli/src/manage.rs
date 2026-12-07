@@ -14,7 +14,7 @@ use light_nix::versions::{Pinned, Pinner, Refresh};
 use light_nix::system::{
     self, Action, ApplyError, Evaluation, PackageInfo, PackageStatus, RecipeInfo, Scope, System, SystemError,
 };
-use light_nix_core::config::{self, Config, LIGHTNIX};
+use light_nix_core::config::{self, Config, InputEntry, LIGHTNIX};
 use light_nix_core::diagnostic::{Diagnostic, Report};
 use light_nix_core::flake_lock::{self, Locked};
 use light_nix_core::lock::{self, Lock, Pin};
@@ -111,6 +111,14 @@ impl Rebuild {
     fn action(&self) -> Option<Action> {
         (!self.no_rebuild).then(|| self.action.into())
     }
+
+    /// Only writing the files, for changes that do not change the system.
+    pub(crate) fn none() -> Self {
+        Self {
+            no_rebuild: true,
+            action: ActionArg::Switch,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -149,6 +157,36 @@ pub struct InitArgs {
     pub rev: Option<String>,
     pub primary_user: Option<String>,
     pub yes: bool,
+    /// The settings of a new configuration (`crate::fresh`).
+    pub fresh: FreshArgs,
+}
+
+/// `lnix init` options for a new configuration, as when installing NixOS.
+#[derive(Args)]
+pub struct FreshArgs {
+    /// Where the new system is mounted, when installing NixOS: its
+    /// configuration goes to <ROOT>/etc/nixos
+    #[arg(long, default_value = "/")]
+    pub root: PathBuf,
+    /// For a new configuration: the host name (default: nixos)
+    #[arg(long)]
+    pub hostname: Option<String>,
+    /// For a new configuration: the time zone, e.g. Asia/Tokyo (default:
+    /// that of the running system)
+    #[arg(long)]
+    pub timezone: Option<String>,
+    /// For a new configuration: the locale (default: en_US.UTF-8)
+    #[arg(long)]
+    pub locale: Option<String>,
+    /// For a new configuration: the console keyboard layout (default: us)
+    #[arg(long)]
+    pub keymap: Option<String>,
+}
+
+impl FreshArgs {
+    fn given(&self) -> bool {
+        self.hostname.is_some() || self.timezone.is_some() || self.locale.is_some() || self.keymap.is_some()
+    }
 }
 
 pub fn init(args: InitArgs) -> anyhow::Result<()> {
@@ -158,16 +196,46 @@ pub fn init(args: InitArgs) -> anyhow::Result<()> {
     if args.target.user {
         return init_home(args);
     }
-    let mut system = System::new(args.target.dir.clone().unwrap_or_else(|| PathBuf::from(NIXOS_DIR)));
+    let dir = match &args.target.dir {
+        Some(dir) => dir.clone(),
+        None if args.fresh.root != Path::new("/") => args.fresh.root.join("etc/nixos"),
+        None => PathBuf::from(NIXOS_DIR),
+    };
+    let mut system = System::new(dir);
     system.nixpkgs_override = args.target.nixpkgs.clone();
     if system.scope == Scope::Project {
         bail!("{} is a project; `lnix init --project` sets it up again", system.dir.display());
     }
     let configuration = system.configuration_path();
     if !configuration.is_file() {
+        if system.config_path().is_file() {
+            bail!(
+                "{} has a lightnix.toml but no configuration.nix; write one that imports ./lightnix",
+                system.dir.display()
+            );
+        }
+        let user = args.primary_user.or_else(sudo_user);
+        return crate::fresh::init(
+            &system,
+            crate::fresh::Settings {
+                root: args.fresh.root,
+                hostname: args.fresh.hostname,
+                timezone: args.fresh.timezone,
+                locale: args.fresh.locale,
+                keymap: args.fresh.keymap,
+                primary_user: user,
+                channel: args.channel,
+                rev: args.rev,
+                nixpkgs: args.target.nixpkgs,
+                yes: args.yes,
+            },
+        );
+    }
+    if args.fresh.given() {
         bail!(
-            "{} does not exist; generate one first (nixos-generate-config)",
-            configuration.display()
+            "{} has a configuration already; change its settings with `lnix set`, \
+             e.g. `lnix set networking.hostName <name>`",
+            system.dir.display()
         );
     }
     let config_exists = system.config_path().is_file();
@@ -490,7 +558,7 @@ fn describe(locked: &Locked) -> String {
     }
 }
 
-fn pin_nixpkgs(
+pub(crate) fn pin_nixpkgs(
     nixpkgs: Option<&Path>,
     rev: Option<String>,
     channel: Option<String>,
@@ -519,10 +587,46 @@ fn pin_nixpkgs(
     Ok(nixpkgs::pin(&rev, channel)?)
 }
 
-pub fn install(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: bool) -> anyhow::Result<()> {
+/// How `lnix install` installs the packages, beyond their names.
+#[derive(Args)]
+pub struct InstallHow {
+    /// An argument of the package's `.override`, e.g.
+    /// `--with variant=mocha --with accents='["blue"]'` (one package only)
+    #[arg(long = "with", value_name = "NAME=VALUE")]
+    pub with: Vec<String>,
+    /// Install the packages as they are, without the recipe that would set
+    /// them up
+    #[arg(long)]
+    pub no_recipe: bool,
+}
+
+pub fn install(
+    target: Target,
+    packages: Vec<String>,
+    how: InstallHow,
+    rebuild: Rebuild,
+    yes: bool,
+) -> anyhow::Result<()> {
     let system = target.system()?;
     let (_, mut config) = system.read_config()?;
     announce_project(&system);
+    // Packages are looked up with the Nix files of this lnix.
+    refresh_bundle(&system)?;
+    if !how.with.is_empty() && packages.len() != 1 {
+        bail!("`--with` sets arguments of one package; install the others on their own");
+    }
+    let overrides: Vec<(String, toml_edit::Value)> = how
+        .with
+        .iter()
+        .map(|arg| match arg.split_once('=') {
+            Some((name, value)) if !name.trim().is_empty() => {
+                Ok((name.trim().to_owned(), config::parse_value(value)))
+            }
+            _ => Err(anyhow::anyhow!("`--with {arg}`: write it as NAME=VALUE, e.g. `--with variant=mocha`")),
+        })
+        .collect::<anyhow::Result<_>>()?;
+    // Packages installed already are changed in place.
+    let custom = !overrides.is_empty() || how.no_recipe;
     let listed = config.packages()?;
     let mut names: Vec<String> = Vec::new();
     // Entries the new ones take the place of: `nodejs` for `nodejs@22`.
@@ -532,7 +636,11 @@ pub fn install(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: boo
             bail!("`{name}`: {problem}; write a package with a version as `nodejs@22` or `nodejs@20.15.1`");
         }
         if listed.iter().any(|p| p.name == name) {
-            say!("{name} is installed already");
+            if custom {
+                names.push(name.to_owned());
+            } else {
+                say!("{name} is installed already");
+            }
             continue;
         }
         if let Some(other) = names.iter().find(|n| version::base(n) == version::base(name)) {
@@ -554,7 +662,7 @@ pub fn install(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: boo
     // As nix/lib/install.nix chooses: a recipe that enables a module which
     // installs a package of its own would drop the version.
     for (name, info) in names.iter().zip(infos.iter_mut()) {
-        if name.contains('@') && info.recipe.as_ref().is_some_and(|r| !keeps_version(r)) {
+        if how.no_recipe || name.contains('@') && info.recipe.as_ref().is_some_and(|r| !keeps_version(r)) {
             info.recipe = None;
         }
     }
@@ -563,13 +671,19 @@ pub fn install(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: boo
     let index = infos
         .iter()
         .filter(plain)
-        .any(|i| i.status == PackageStatus::Missing)
+        .any(|i| i.status == PackageStatus::Missing && !i.name.contains('#'))
         .then(|| crate::search::load_index(&system).ok())
         .flatten();
     let packages = index.as_ref().map(|i| i.packages.as_slice());
     let problems: Vec<Diagnostic> = infos.iter().filter(plain).filter_map(|i| problem(i, packages)).collect();
     if !problems.is_empty() {
         return Err(refusal(problems, "nothing was installed"));
+    }
+    if let Some(info) = infos.first().filter(|_| !overrides.is_empty()) {
+        let problems = override_problems(info, &overrides);
+        if !problems.is_empty() {
+            return Err(refusal(problems, "nothing was installed"));
+        }
     }
 
     let unfree = config.allow_unfree()?;
@@ -591,7 +705,11 @@ pub fn install(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: boo
         config.remove_package(name)?;
     }
     for (name, info) in names.iter().zip(&infos) {
-        config.add_package(name)?;
+        if custom {
+            config.put_package(name, how.no_recipe.then_some("plain"), &overrides)?;
+        } else {
+            config.add_package(name)?;
+        }
         if info.unfree {
             config.add_unfree(&info.name)?;
         }
@@ -615,22 +733,52 @@ pub fn install(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: boo
             None => print_package(info, user.as_deref(), !unfree.allows(name)),
         }
     }
+    for (name, value) in &overrides {
+        say!("      with {name} = {}", value.to_string().trim());
+    }
+    if how.no_recipe {
+        say!("      without a recipe");
+    }
     for name in &replaced {
         say!("  - {name} (replaced)");
     }
     if let Some(user) = &new_user {
         say!("Setting lightnix.primaryUser = \"{user}\" (used by the recipes above)");
     }
+
+    // Services of the packages are offered, and enabled when asked for, in
+    // the same rebuild. Without asking (`--yes`, no terminal) they are only
+    // mentioned afterwards: a service may want settings first, or open ports.
+    let mut suggestions: Vec<&String> = Vec::new();
+    for option in infos.iter().filter_map(|i| i.recipe.as_ref()).flat_map(|r| &r.suggest) {
+        if !suggestions.contains(&option) {
+            suggestions.push(option);
+        }
+    }
+    if system.scope == Scope::Nixos && asks(yes) {
+        let mut enabled = Vec::new();
+        for option in suggestions.iter().copied() {
+            let Some(module) = option.strip_suffix(".enable") else { continue };
+            let path: Vec<&str> = option.split('.').collect();
+            // An explicit `false` is left alone.
+            if config.get(&path).is_some_and(|item| item.as_bool().is_some()) {
+                continue;
+            }
+            if ask(&format!("Also enable {module}?"))? {
+                config.set(&path, true.into())?;
+                enabled.push(option);
+            }
+        }
+        suggestions.retain(|option| !enabled.contains(option));
+        for option in &enabled {
+            say!("  {option} = true");
+        }
+    }
     if !confirm(yes)? {
         return Ok(());
     }
     apply_with_lock(&system, &config, lock, &rebuild)?;
 
-    let suggestions: Vec<&String> = infos
-        .iter()
-        .filter_map(|i| i.recipe.as_ref())
-        .flat_map(|r| &r.suggest)
-        .collect();
     if !suggestions.is_empty() {
         if system.scope == Scope::Home {
             say!("\nhome-manager modules for them, which also manage their configuration files:");
@@ -861,7 +1009,8 @@ pub fn update(target: Target, channel: Option<String>, rebuild: Rebuild, yes: bo
         }
         // Packages at versions may have newer ones within their series.
         let (file, changed) = pin_versions(&system, &config, None, None, Refresh::All)?;
-        let Some(file) = file.filter(|_| !changed.is_empty()) else {
+        // (or inputs of lightnix.inputs, which pin_versions locks again)
+        let Some(file) = file else {
             if !version_specs(&config)?.is_empty() {
                 say!("The packages pinned at versions are up to date");
             }
@@ -1088,7 +1237,7 @@ pub(crate) fn apply(system: &System, config: &Config, rebuild: &Rebuild) -> anyh
 }
 
 /// [`apply`] with lnix.lock as [`pin_versions`] gave it.
-fn apply_with_lock(
+pub(crate) fn apply_with_lock(
     system: &System,
     config: &Config,
     lock: Option<NewFile>,
@@ -1102,7 +1251,7 @@ fn apply_with_lock(
 }
 
 /// A file to write, and what to write to it.
-type NewFile = (PathBuf, String);
+pub(crate) type NewFile = (PathBuf, String);
 
 /// The packages of lightnix.toml pinned at a version (`nodejs@22`).
 fn version_specs(config: &Config) -> anyhow::Result<Vec<String>> {
@@ -1118,7 +1267,7 @@ fn version_specs(config: &Config) -> anyhow::Result<Vec<String>> {
 /// it is when `None`), looking them up in `nixpkgs` (the configuration's when
 /// `None`). Returns lnix.lock to write, unless it stays as it is, and the
 /// packages whose pins changed.
-fn pin_versions(
+pub(crate) fn pin_versions(
     system: &System,
     config: &Config,
     lock: Option<Lock>,
@@ -1126,11 +1275,12 @@ fn pin_versions(
     refresh: Refresh,
 ) -> anyhow::Result<(Option<NewFile>, Vec<Pinned>)> {
     let specs = version_specs(config)?;
+    let inputs = config.inputs()?;
     let path = system.lock_path();
     let written = std::fs::read_to_string(&path).ok();
     let mut lock = match lock.map_or_else(|| system.read_lock(), |lock| Ok(Some(lock)))? {
         Some(lock) => lock,
-        None if specs.is_empty() => return Ok((None, Vec::new())),
+        None if specs.is_empty() && inputs.is_empty() => return Ok((None, Vec::new())),
         None => Lock::empty(),
     };
     if !specs.is_empty() {
@@ -1146,11 +1296,36 @@ fn pin_versions(
     let progress = |message: &str| say!("{message}");
     let specs: Vec<&str> = specs.iter().map(String::as_str).collect();
     let pinned = Pinner::new(&entry, nixpkgs, &progress).pin(&mut lock, &specs, refresh)?;
+    lock_inputs(&mut lock, &inputs, matches!(refresh, Refresh::All))?;
     let text = lock.to_toml();
     if written.as_deref() == Some(text.as_str()) || (written.is_none() && lock.is_empty()) {
         return Ok((None, pinned));
     }
     Ok((Some((path, text)), pinned))
+}
+
+/// Locks the flakes of `lightnix.inputs` that lnix.lock does not have at
+/// their URL, all of them again with `update`, and forgets those that are
+/// gone.
+fn lock_inputs(lock: &mut Lock, inputs: &[InputEntry], update: bool) -> anyhow::Result<()> {
+    lock.inputs.retain(|name, _| inputs.iter().any(|i| &i.name == name));
+    for input in inputs {
+        let before = lock.inputs.get(&input.name).filter(|pin| pin.url == input.url);
+        if before.is_some() && !update {
+            continue;
+        }
+        say!("Locking the input {} ({})...", input.name, input.url);
+        let locked = light_nix::inputs::lock(&input.url, update)
+            .with_context(|| format!("locking the input `{}` ({})", input.name, input.url))?;
+        let short = |pin: &lock::InputPin| pin.rev.as_deref().map_or("?", |r| &r[..r.len().min(12)]).to_owned();
+        match before {
+            Some(before) if before.locked == locked.pin.locked => say!("{} is up to date ({})", input.name, short(before)),
+            Some(before) => say!("{}: {} -> {}", input.name, short(before), short(&locked.pin)),
+            None => say!("Locked {} at {}", input.name, short(&locked.pin)),
+        }
+        lock.inputs.insert(input.name.clone(), locked.pin);
+    }
+    Ok(())
 }
 
 /// Pins the packages of lightnix.toml at their versions where lnix.lock
@@ -1180,13 +1355,40 @@ fn report_pinned(pinned: &[Pinned]) {
 
 /// Writes `files` and rebuilds, restoring them if that fails.
 fn apply_files(system: &System, files: &[(PathBuf, String)], rebuild: &Rebuild, file: &str) -> anyhow::Result<()> {
+    apply_files_with(system, files, rebuild, file, None)
+}
+
+/// Writes `files` (and records them in the history), rebuilding as `rebuild`
+/// says; for commands that write other files than lightnix.toml.
+pub(crate) fn write_files(system: &System, files: &[(PathBuf, String)], rebuild: &Rebuild, label: &str) -> anyhow::Result<()> {
+    refresh_bundle(system)?;
+    apply_files(system, files, rebuild, label)
+}
+
+/// `lnix rollback`: writes the files of history entry `id` and rebuilds.
+pub(crate) fn apply_restored(system: &System, files: &[(PathBuf, String)], rebuild: &Rebuild, id: u32) -> anyhow::Result<()> {
+    refresh_bundle(system)?;
+    apply_files_with(system, files, rebuild, "the configuration", Some(id))
+}
+
+/// [`apply_files`], recording the change in the history of the configuration
+/// once it is built (`rollback_to`: the entry a rollback goes back to).
+fn apply_files_with(
+    system: &System,
+    files: &[(PathBuf, String)],
+    rebuild: &Rebuild,
+    file: &str,
+    rollback_to: Option<u32>,
+) -> anyhow::Result<()> {
     let action = rebuild.action();
     if let Some(action) = action {
         system.supports(action)?;
         announce(system, action);
     }
+    crate::history::before_change(system);
     match system.apply(files, action) {
         Ok(evaluation) => {
+            crate::history::after_change(system, rollback_to);
             if let (Some(evaluation), Some(action)) = (evaluation, action) {
                 finish(system, &evaluation, action);
             }
@@ -1207,7 +1409,7 @@ fn apply_files(system: &System, files: &[(PathBuf, String)], rebuild: &Rebuild, 
 }
 
 /// Keeps lightnix/ in step with this lnix.
-fn refresh_bundle(system: &System) -> anyhow::Result<()> {
+pub(crate) fn refresh_bundle(system: &System) -> anyhow::Result<()> {
     let written = system.write_bundle()?;
     if !written.changed.is_empty() {
         say!(
@@ -1235,6 +1437,16 @@ pub(crate) fn refusal(problems: Vec<Diagnostic>, afterword: &str) -> anyhow::Err
 pub(crate) fn problem(info: &PackageInfo, index: Option<&[Package]>) -> Option<Diagnostic> {
     let name = &info.name;
     match info.status {
+        PackageStatus::Missing if name.contains('#') => {
+            let input = name.split('#').next().unwrap_or_default();
+            let diagnostic = Diagnostic::error(format!("`{name}` is not a package of the input `{input}`"));
+            let close = suggest::closest(name, info.siblings.iter().map(String::as_str), 3);
+            Some(if close.is_empty() {
+                diagnostic.with_help(format!("`lnix input list` shows the inputs; `lnix input add {input} <url>` adds one"))
+            } else {
+                diagnostic.with_help(format!("did you mean {}?", alternatives(&close)))
+            })
+        }
         PackageStatus::Missing => {
             let diagnostic = Diagnostic::error(format!("`{name}` is not in nixpkgs"));
             let close = suggest::closest(name, info.siblings.iter().map(String::as_str), 3);
@@ -1275,6 +1487,37 @@ pub(crate) fn problem(info: &PackageInfo, index: Option<&[Package]>) -> Option<D
     }
 }
 
+/// What is wrong with the `.override` arguments of `lnix install --with`.
+fn override_problems(info: &PackageInfo, overrides: &[(String, toml_edit::Value)]) -> Vec<Diagnostic> {
+    let name = &info.name;
+    if info.overrides.is_empty() {
+        return vec![Diagnostic::error(format!("`{name}` takes no arguments to override"))];
+    }
+    let mut problems = Vec::new();
+    if let Some(recipe) = info.recipe.as_ref().filter(|r| !keeps_version(r)) {
+        problems.push(
+            Diagnostic::error(format!(
+                "the recipe `{}` installs `{name}` through a module, with a package of its own",
+                recipe.name
+            ))
+            .with_help("add `--no-recipe` to install the package with these arguments yourself"),
+        );
+    }
+    for (arg, _) in overrides {
+        if info.overrides.contains(arg) {
+            continue;
+        }
+        let diagnostic = Diagnostic::error(format!("`{name}` has no argument `{arg}` to override"));
+        let close = suggest::closest(arg, info.overrides.iter().map(String::as_str), 3);
+        problems.push(if close.is_empty() {
+            diagnostic.with_note(format!("it takes {}", quoted(&info.overrides.iter().map(String::as_str).collect::<Vec<_>>())))
+        } else {
+            diagnostic.with_help(format!("did you mean {}?", alternatives(&close)))
+        });
+    }
+    problems
+}
+
 /// Packages to install instead of `name`, with their descriptions.
 fn offers(name: &str, close: &[&str], index: &[Package]) -> Option<String> {
     let offered = search::alternatives(index, name, close, 5);
@@ -1306,14 +1549,14 @@ fn print_package(info: &PackageInfo, user: Option<&str>, newly_unfree: bool) {
     let description = info.description.as_deref().map(|d| format!(" - {d}")).unwrap_or_default();
     say!("  + {}{version}{description}", info.name);
     if let Some(recipe) = info.recipe.as_ref().filter(|r| applies(r)) {
-        print_recipe(recipe, user);
+        print_recipe(recipe, version::base(&info.name), user);
     }
     if info.unfree && newly_unfree {
         say!("      unfree license: it will be allowed in lightnix.allowUnfree");
     }
 }
 
-fn print_recipe(recipe: &RecipeInfo, user: Option<&str>) {
+fn print_recipe(recipe: &RecipeInfo, package: &str, user: Option<&str>) {
     match &recipe.description {
         Some(description) => say!("      recipe `{}`: {description}", recipe.name),
         None => say!("      recipe `{}`", recipe.name),
@@ -1322,6 +1565,7 @@ fn print_recipe(recipe: &RecipeInfo, user: Option<&str>) {
     flatten(&recipe.set, String::new(), &mut settings);
     for (path, value) in settings {
         let path = path.replace("${user}", user.unwrap_or("<user>"));
+        let value = value.replace("${package}", package);
         say!("        {path} = {value}");
     }
     match &recipe.install {
@@ -1381,17 +1625,32 @@ fn sudo_user() -> Option<String> {
     std::env::var("SUDO_USER").ok().filter(|u| !u.is_empty() && u != "root")
 }
 
+/// [`confirm`], for other modules.
+pub(crate) fn confirm_change(yes: bool) -> anyhow::Result<bool> {
+    confirm(yes)
+}
+
 fn confirm(yes: bool) -> anyhow::Result<bool> {
-    if yes || !std::io::stdin().is_terminal() {
+    if !asks(yes) {
         return Ok(true);
     }
-    eprint!("Proceed? [Y/n] ");
-    std::io::stderr().flush()?;
-    let mut answer = String::new();
-    std::io::stdin().lock().read_line(&mut answer)?;
-    let proceed = matches!(answer.trim().to_lowercase().as_str(), "" | "y" | "yes");
+    let proceed = ask("Proceed?")?;
     if !proceed {
         say!("Nothing was changed.");
     }
     Ok(proceed)
+}
+
+/// Whether lnix asks questions: not with `--yes`, nor without a terminal.
+pub(crate) fn asks(yes: bool) -> bool {
+    !yes && std::io::stdin().is_terminal()
+}
+
+/// A yes/no question, yes by default.
+pub(crate) fn ask(question: &str) -> anyhow::Result<bool> {
+    eprint!("{question} [Y/n] ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    Ok(matches!(answer.trim().to_lowercase().as_str(), "" | "y" | "yes"))
 }

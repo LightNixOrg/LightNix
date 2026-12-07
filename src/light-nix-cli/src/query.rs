@@ -21,6 +21,8 @@ struct Listed<'a> {
     unfree: bool,
     /// The recipe it is installed with, if it does more than install it.
     recipe: Option<&'a str>,
+    /// Arguments of its `.override`, as `name = value`.
+    overrides: Vec<String>,
 }
 
 /// `lnix list`
@@ -69,6 +71,7 @@ pub fn list(target: Target, json: bool) -> anyhow::Result<()> {
                 description: info.and_then(|i| i.description.as_deref()),
                 unfree: info.is_some_and(|i| i.unfree),
                 recipe,
+                overrides: package.overrides.iter().map(|(k, v)| format!("{k} = {v}")).collect(),
             }
         })
         .collect();
@@ -90,6 +93,10 @@ pub fn list(target: Target, json: bool) -> anyhow::Result<()> {
         }
         if let Some(recipe) = package.recipe {
             line += &format!(" {}", paint(&format!("(recipe: {recipe})"), Color::Cyan.foreground()));
+        }
+        if !package.overrides.is_empty() {
+            let with = format!("(with {})", package.overrides.join(", "));
+            line += &format!(" {}", paint(&with, Color::Cyan.foreground()));
         }
         say!("{line}");
         if let Some(description) = package.description {
@@ -116,6 +123,9 @@ pub fn info(target: Target, names: Vec<String>) -> anyhow::Result<()> {
         .iter()
         .map(|n| version::base(n.strip_prefix("pkgs.").unwrap_or(n)).to_owned())
         .collect();
+    if system.is_initialized() {
+        crate::manage::refresh_bundle(&system)?;
+    }
     let infos = system.query(&names)?;
 
     let color = render::stdout_color();
@@ -181,6 +191,7 @@ fn print_info(info: &PackageInfo, installed: bool, user: Option<&str>, color: bo
         flatten(&recipe.set, String::new(), &mut settings);
         for (path, value) in settings {
             let path = path.replace("${user}", user.unwrap_or("<user>"));
+            let value = value.replace("${package}", &info.name);
             say!("  {}{path} = {value}", label(""));
         }
         if let Some(target) = recipe.install.as_str().filter(|_| !is_default_install(&recipe.install)) {

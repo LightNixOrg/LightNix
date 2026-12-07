@@ -149,8 +149,8 @@ let
           [ ];
     in
     # Packages pinned at a version (`nodejs@22`) are lnix's to check, against
-    # lnix.lock.
-    if lib.hasInfix "@" name || resolve attrPath != null then
+    # lnix.lock, and so are packages of inputs (`ags#agsFull`).
+    if lib.hasInfix "@" name || lib.hasInfix "#" name || resolve attrPath != null then
       [ ]
     else
       problem "package" path { inherit name siblings; };
@@ -189,6 +189,8 @@ let
     in
     if hint != null && hint.kind == "pkgs" && isString value then
       checkPackage path value
+    else if hint != null && hint.kind == "pkgs" && isList value then
+      lib.concatLists (lib.imap0 (i: v: if isString v then checkPackage (path ++ [ i ]) v else [ ]) value)
     else
       let
         problems = checkValue path option.type value;
@@ -291,7 +293,7 @@ let
     else if name == "submodule" then
       (if isAttrs value then checkSubmodule path type value else typeProblem path type)
     else if valid type value then
-      [ ]
+      (if isString value then lib.concatMap (checkPackage path) (decode.references value) else [ ])
     else
       typeProblem path type;
 

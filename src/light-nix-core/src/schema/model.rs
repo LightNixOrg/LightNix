@@ -120,7 +120,11 @@ impl Schema {
             .filter_map(OptionDecl::from_raw)
             .map(|mut option| {
                 if let Some(hint) = hints.get(&option.path.join(".")) {
-                    option.ty = hint.ty();
+                    // A hint on a list option is about its elements.
+                    option.ty = match option.ty {
+                        Ty::List(_) => Ty::List(Box::new(hint.ty())),
+                        _ => hint.ty(),
+                    };
                 }
                 option
             })

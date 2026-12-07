@@ -86,7 +86,13 @@ impl Nix {
     }
 
     pub fn eval_with(&self, entry: &Path, args: &[(&str, Arg)]) -> Result<Vec<u8>, NixError> {
+        self.eval_with_options(entry, args, &[])
+    }
+
+    /// [`Nix::eval_with`] with more options for nix-instantiate.
+    pub fn eval_with_options(&self, entry: &Path, args: &[(&str, Arg)], options: &[&str]) -> Result<Vec<u8>, NixError> {
         let mut command = instantiate();
+        command.args(options);
         command.args(["--eval", "--strict", "--json"]).arg(entry);
         if let Some(nixpkgs) = &self.nixpkgs {
             command.args(["--arg", "nixpkgs", &nix_path_expr(&std::path::absolute(nixpkgs)?)]);
