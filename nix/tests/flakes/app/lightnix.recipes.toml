@@ -1,0 +1,6 @@
+[nixos.app]
+description = "The app, set up for the main user"
+modules = ["default"]
+install = false
+set.programs.app.enable = true
+set.programs.app.users = ["${user}"]

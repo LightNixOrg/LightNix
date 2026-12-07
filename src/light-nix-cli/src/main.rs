@@ -15,6 +15,7 @@ use light_nix_core::schema::stats::Stats;
 
 #[macro_use]
 mod render;
+mod flakes;
 mod fresh;
 mod history;
 mod inputs;
@@ -69,7 +70,10 @@ enum Command {
     Install {
         /// Attribute paths in nixpkgs, optionally at a version: `nodejs@22`
         /// is the newest 22.x, `nodejs@20.15.1` that release, from an older
-        /// nixpkgs if need be (found with nixhub.io, pinned in lnix.lock)
+        /// nixpkgs if need be (found with nixhub.io, pinned in lnix.lock).
+        /// Or flakes, installed as a whole with the modules they come with
+        /// and their recipe: `github:bea4dev/ShojiWM`, `owner/repo`, a URL
+        /// or a directory (`lnix remove shojiwm` removes it again)
         #[arg(required = true)]
         packages: Vec<String>,
         #[command(flatten)]
@@ -83,7 +87,8 @@ enum Command {
     },
     /// Remove packages from lightnix.toml and rebuild
     Remove {
-        /// `nodejs` removes `nodejs@22` too
+        /// `nodejs` removes `nodejs@22` too; a flake installed as a whole
+        /// goes by its name (`shojiwm`) or URL, and its input with it
         #[arg(required = true)]
         packages: Vec<String>,
         #[command(flatten)]

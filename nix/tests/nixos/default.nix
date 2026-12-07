@@ -49,6 +49,39 @@ let
   '';
   withInputs = (evalWith inputsLock inputsToml).config;
   unlocked = (evalWith null inputsToml).config;
+
+  # Flakes installed as a whole (`lnix install <url>`): with a recipe of
+  # their own, with one worked out, and of a module only.
+  flakeUrl = name: "path:" + builtins.unsafeDiscardStringContext "${../flakes + "/${name}"}";
+  flakesToml = builtins.toFile "lightnix.toml" ''
+    system.stateVersion = "26.05"
+    boot.isContainer = true
+    users.users.alice.isNormalUser = true
+    environment.persist = ["/var/lib"]
+
+    [lightnix]
+    packages = ["app#", "auto#", "persist#"]
+    primaryUser = "alice"
+    inputs.app = { url = "${flakeUrl "app"}", modules = ["default"] }
+    inputs.auto = { url = "${flakeUrl "auto"}", modules = ["default"], caches = true }
+    inputs.persist = { url = "${flakeUrl "persist"}", modules = ["default"] }
+  '';
+  flakesLock = builtins.toFile "lnix.lock" ''
+    version = 1
+    [inputs.app]
+    url = "${flakeUrl "app"}"
+    locked = "${flakeUrl "app"}"
+    [inputs.auto]
+    url = "${flakeUrl "auto"}"
+    locked = "${flakeUrl "auto"}"
+    substituters = ["https://auto.cachix.org"]
+    trustedPublicKeys = ["auto.cachix.org-1:key="]
+    [inputs.persist]
+    url = "${flakeUrl "persist"}"
+    locked = "${flakeUrl "persist"}"
+  '';
+  withFlakes = (evalWith flakesLock flakesToml).config;
+  flakePackages = map (p: p.name) withFlakes.environment.systemPackages;
   ibus = (eval ./ibus.toml).config;
 
   problems = import ../../cli/check.nix {
@@ -238,6 +271,22 @@ check "steam recipe enables programs.steam" b.programs.steam.enable
   && has "tool-from-input" withInputs.environment.systemPackages
 )
 ++ check "modules of inputs are imported" withInputs.fromInput.enable
+++ check "a flake's own recipe" (
+  withFlakes.programs.app.enable
+  && withFlakes.programs.app.users == [ "alice" ]
+  && !lib.elem "app-from-flake" flakePackages
+)
+++ check "a recipe worked out for a flake: its module enabled, its package installed" (
+  withFlakes.environment.etc.auto.text == "enabled" && lib.elem "auto-from-flake" flakePackages
+)
+++ check "a flake of a module only installs nothing" (
+  withFlakes.environment.persist == [ "/var/lib" ]
+  && (builtins.tryEval (builtins.deepSeq flakePackages true)).success
+)
+++ check "binary caches of flakes" (
+  lib.elem "https://auto.cachix.org" withFlakes.nix.settings.substituters
+  && lib.elem "auto.cachix.org-1:key=" withFlakes.nix.settings.trusted-public-keys
+)
 ++ check "inputs must be locked" (
   !(builtins.tryEval (builtins.deepSeq unlocked.environment.systemPackages true)).success
 )

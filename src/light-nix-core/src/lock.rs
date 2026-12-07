@@ -44,6 +44,12 @@ pub struct InputPin {
     /// Unix time of the revision.
     #[serde(rename = "lastModified", default, skip_serializing_if = "Option::is_none")]
     pub last_modified: Option<u64>,
+    /// The binary caches the nixConfig of its flake.nix names, used when
+    /// lightnix.toml says `caches = true`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub substituters: Vec<String>,
+    #[serde(rename = "trustedPublicKeys", default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_public_keys: Vec<String>,
 }
 
 /// Where a package pinned at a version comes from: an attribute of the

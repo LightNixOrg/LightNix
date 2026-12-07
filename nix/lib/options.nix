@@ -94,14 +94,24 @@ in
                 (home-manager).
               '';
             };
+            caches = mkOption {
+              type = types.bool;
+              default = false;
+              description = ''
+                Whether to use the binary caches the `nixConfig` of the
+                flake names (NixOS), as lnix.lock records them; `lnix
+                install <url>` asks.
+              '';
+            };
           };
         }
       );
       default = { };
       description = ''
         Flakes to take packages (and modules) from, added with
-        `lnix input add <name> <url>`. Their packages are written
-        `<name>#<package>`, e.g. `ags#agsFull`.
+        `lnix input add <name> <url>` or `lnix install <url>`. Their packages
+        are written `<name>#<package>`, e.g. `ags#agsFull`; the flake itself
+        `<name>#`.
       '';
     };
 

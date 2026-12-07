@@ -14,8 +14,9 @@
 #                                          the package is in lightnix.allowUnfree
 #   suggest    = ["services.foo.enable"]   options to offer (CLI only)
 #
-# Tables are layered (generated < curated < user); a later layer replaces a
-# recipe of the same name and wins when several recipes match a package.
+# Tables are layered (generated < curated < flakes' own < user); a later
+# layer replaces a recipe of the same name and wins when several recipes
+# match a package. Flakes bring theirs in lightnix.recipes.toml (inputs.nix).
 {
   lib,
   defaultInstall ? "environment.systemPackages",
@@ -75,6 +76,56 @@ rec {
 
   # Whether installing a package with `recipe` needs `lightnix.primaryUser`.
   needsUser = recipe: lib.hasInfix "\${user}" (builtins.toJSON recipe.set);
+
+  # The recipe for a flake installed as a whole (`shojiwm#`, by `lnix install
+  # <url>`) that brings none of its own (inputs.nix), or null:
+  #   - with modules of it imported, the `enable` of the module named after
+  #     it (programs.<name>, services.<name>, ...), which installs it;
+  #   - without, nixpkgs' recipe of the name if that one installs the very
+  #     package it is given (a font: fonts.packages).
+  # `find` is that of the usable recipes.
+  forFlake =
+    {
+      options,
+      find,
+      name,
+      modules,
+    }:
+    let
+      declared = path: lib.hasAttrByPath path options && lib.isOption (lib.getAttrFromPath path options);
+      enable = lib.findFirst declared null [
+        [ "programs" name "enable" ]
+        [ "services" name "enable" ]
+        [ "wayland" "windowManager" name "enable" ]
+        [ name "enable" ]
+      ];
+      nixpkgs = find name;
+      auto = recipe: {
+        name = "${name}#~auto";
+        layer = -1;
+        description = null;
+        match = [
+          "${name}#"
+          "${name}#default"
+        ];
+        matchRegex = [ ];
+        unfree = [ ];
+        suggest = [ ];
+      } // recipe;
+    in
+    if modules != [ ] then
+      if enable == null then
+        null
+      else
+        auto {
+          description = "enables ${lib.concatStringsSep "." (lib.init enable)}, the module of the flake";
+          install = false;
+          set = lib.setAttrByPath enable true;
+        }
+    else if nixpkgs != null && keepsVersion nixpkgs then
+      auto { inherit (nixpkgs) description install set unfree suggest; }
+    else
+      null;
 
   # The recipe for a package attribute path, or null.
   find =

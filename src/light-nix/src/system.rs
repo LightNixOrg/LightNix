@@ -245,6 +245,31 @@ pub struct PackageInfo {
     pub recipe: Option<RecipeInfo>,
 }
 
+/// What `lnix install <url>` needs to know about a flake
+/// (`nix/cli/flake.nix`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlakeInfo {
+    /// Its packages for this system (none when there are very many).
+    pub packages: Vec<String>,
+    /// Whether it has the package asked for (`default` for the flake).
+    pub has_package: bool,
+    pub version: Option<String>,
+    /// The description of that package.
+    pub description: Option<String>,
+    /// Where the options of the modules to import are, at most 3 deep.
+    #[serde(default)]
+    pub declared: Vec<String>,
+    /// Its modules for the scope.
+    pub modules: Vec<String>,
+    /// The modules to import.
+    pub imports: Vec<String>,
+    /// Its own recipe (lightnix.recipes.toml), or the one worked out.
+    pub recipe: Option<RecipeInfo>,
+    #[serde(default)]
+    pub overlays: Vec<String>,
+}
+
 fn yes() -> bool {
     true
 }
@@ -264,6 +289,10 @@ pub enum PackageStatus {
 #[serde(rename_all = "camelCase")]
 pub struct RecipeInfo {
     pub name: String,
+    /// For a flake: "flake" (its lightnix.recipes.toml) or "auto" (worked
+    /// out by lnix).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub description: Option<String>,
     /// Option the package goes to, or `false`.
     pub install: serde_json::Value,
@@ -585,6 +614,32 @@ impl System {
             args.push(("lock", Arg::Path(&lock)));
         }
         let output = nix.eval_with_options(&entry, &args, &self.input_args(true))?;
+        Ok(serde_json::from_slice(&output).map_err(NixError::from)?)
+    }
+
+    /// What `lnix install <url>` needs to know about the flake at the locked
+    /// reference `locked`, to install it as the input `name`: the flake
+    /// itself, or its `package` (`nix/cli/flake.nix`).
+    pub fn inspect_flake(&self, locked: &str, name: &str, package: Option<&str>) -> Result<FlakeInfo, SystemError> {
+        let nix = Nix::new(self.nixpkgs()?, None);
+        let home_manager = match self.scope {
+            Scope::Home => self.home_manager()?,
+            _ => None,
+        };
+        let entry = self.bundle_dir().join("cli/flake.nix");
+        let config = self.config_path();
+        let mut args = vec![
+            ("scope", Arg::Str(self.scope.name())),
+            ("toml", Arg::Path(&config)),
+            ("locked", Arg::Str(locked)),
+            ("name", Arg::Str(name)),
+            ("package", Arg::Str(package.unwrap_or(""))),
+        ];
+        if let Some(path) = &home_manager {
+            args.push(("homeManager", Arg::Path(path)));
+        }
+        let options = ["--option", "extra-experimental-features", "nix-command flakes", "--read-write-mode"];
+        let output = nix.eval_with_options(&entry, &args, &options)?;
         Ok(serde_json::from_slice(&output).map_err(NixError::from)?)
     }
 
@@ -1033,6 +1088,7 @@ map (path: let found = get path; in if found ? value then show 0 found.value els
             Scope::Nixos => {
                 let mut command = Command::new("nixos-rebuild");
                 command.arg(action.nixos_rebuild_arg());
+                command.args(self.cache_args());
                 if self.is_flake() {
                     command.arg("--flake").arg(absolute(&self.dir));
                 } else {
@@ -1078,6 +1134,37 @@ map (path: let found = get path; in if found ? value then show 0 found.value els
             args.push("--read-write-mode");
         }
         args
+    }
+
+    /// `--option`s that let a build use the binary caches of the inputs with
+    /// `caches = true` (`nix/lib/inputs.nix`) before the configuration that
+    /// adds them to nix.conf is active.
+    fn cache_args(&self) -> Vec<String> {
+        let Ok((_, config)) = self.read_config() else {
+            return Vec::new();
+        };
+        let Some(lock) = self.read_lock().ok().flatten() else {
+            return Vec::new();
+        };
+        let mut substituters: Vec<String> = Vec::new();
+        let mut keys: Vec<String> = Vec::new();
+        for input in config.inputs().unwrap_or_default().iter().filter(|i| i.caches) {
+            if let Some(pin) = lock.inputs.get(&input.name).filter(|pin| pin.url == input.url) {
+                substituters.extend(pin.substituters.iter().cloned());
+                keys.extend(pin.trusted_public_keys.iter().cloned());
+            }
+        }
+        if substituters.is_empty() {
+            return Vec::new();
+        }
+        vec![
+            "--option".into(),
+            "extra-substituters".into(),
+            substituters.join(" "),
+            "--option".into(),
+            "extra-trusted-public-keys".into(),
+            keys.join(" "),
+        ]
     }
 
     fn has_inputs(&self) -> bool {

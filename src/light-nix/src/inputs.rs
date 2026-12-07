@@ -38,12 +38,15 @@ pub fn lock(url: &str, refresh: bool) -> Result<Locked, NixError> {
         return Err(NixError::Eval(last_error_line(&output.stderr)));
     }
     let metadata: Metadata = serde_json::from_slice(&output.stdout)?;
+    let caches = caches(&metadata.url);
     Ok(Locked {
         pin: InputPin {
             url: url.to_owned(),
             locked: metadata.url,
             rev: metadata.revision,
             last_modified: metadata.last_modified,
+            substituters: caches.substituters,
+            trusted_public_keys: caches.trusted_public_keys,
         },
         description: metadata.description,
     })
@@ -76,4 +79,39 @@ in {{
         locked = nix_string(locked),
     );
     Ok(serde_json::from_slice(&nix.fetch_expr(&expr)?)?)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Caches {
+    substituters: Vec<String>,
+    trusted_public_keys: Vec<String>,
+}
+
+/// The binary caches the `nixConfig` of the flake at the locked reference
+/// `locked` names, besides cache.nixos.org. A flake.nix that cannot be read
+/// names none.
+fn caches(locked: &str) -> Caches {
+    let expr = format!(
+        r#"let
+  file = (builtins.getFlake {locked}).outPath + "/flake.nix";
+  config = if builtins.pathExists file then (import file).nixConfig or {{ }} else {{ }};
+  list = v: if builtins.isList v then v else builtins.filter builtins.isString (builtins.split "[ \t\n]+" v);
+  values = names: builtins.concatMap (n: list (config.${{n}} or [ ])) names;
+in {{
+  substituters = builtins.filter (s: builtins.match "https?://cache\\.nixos\\.org/?" s == null)
+    (values [ "extra-substituters" "substituters" ]);
+  trustedPublicKeys = builtins.filter (k: builtins.match "cache\\.nixos\\.org-1:.*" k == null)
+    (values [ "extra-trusted-public-keys" "trusted-public-keys" ]);
+}}"#,
+        locked = nix_string(locked),
+    );
+    let mut command = crate::nix::instantiate();
+    command.args(["--read-write-mode", "--eval", "--strict", "--json", "--expr", &expr]);
+    command
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| serde_json::from_slice(&output.stdout).ok())
+        .unwrap_or_default()
 }

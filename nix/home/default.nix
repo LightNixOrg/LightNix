@@ -15,10 +15,13 @@ in
 {
   imports = [
     ./options.nix
-    (import ../lib/install.nix {
-      scope = "home";
-      userRecipes = toml'.userRecipes files;
-    })
+    (import ../lib/install.nix (
+      {
+        scope = "home";
+        userRecipes = toml'.userRecipes files;
+      }
+      // toml'.flakeRecipes files lock "home"
+    ))
     (toml'.versions lock)
     (toml'.inputs files lock [
       "homeManagerModules"

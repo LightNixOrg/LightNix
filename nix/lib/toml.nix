@@ -39,6 +39,36 @@ in
       _module.args.lightnixInputs = inputs.flakes;
     };
 
+  # The arguments of ./install.nix for what the inputs of installed packages
+  # bring to `scope`: their recipes, and those installed as a whole.
+  flakeRecipes =
+    files: lock: scope:
+    let
+      inputs = import ./inputs.nix { inherit files lock; };
+    in
+    {
+      flakeRecipes = inputs.recipes scope;
+      wholeFlakes = inputs.whole;
+    };
+
+  # The binary caches of the inputs that may use theirs (NixOS).
+  caches =
+    files: lock:
+    let
+      inherit (import ./inputs.nix { inherit files lock; }) caches;
+    in
+    {
+      _file = ./toml.nix;
+      config =
+        if caches.substituters == [ ] then
+          { }
+        else
+          {
+            nix.settings.substituters = caches.substituters;
+            nix.settings.trusted-public-keys = caches.trustedPublicKeys;
+          };
+    };
+
   # The definitions of one file; several files merge like any other modules.
   module = file: {
     _file = file;

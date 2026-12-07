@@ -16,12 +16,16 @@ in
 {
   imports = [
     ./options.nix
-    (import ../lib/install.nix {
-      scope = "nixos";
-      userRecipes = toml'.userRecipes files;
-    })
+    (import ../lib/install.nix (
+      {
+        scope = "nixos";
+        userRecipes = toml'.userRecipes files;
+      }
+      // toml'.flakeRecipes files lock "nixos"
+    ))
     (toml'.versions lock)
     (toml'.inputs files lock [ "nixosModules" ])
+    (toml'.caches files lock)
   ]
   ++ map toml'.module files;
 }

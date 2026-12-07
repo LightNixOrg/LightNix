@@ -45,6 +45,8 @@ pub struct InputEntry {
     pub url: String,
     /// Its modules to import.
     pub modules: Vec<String>,
+    /// Whether the binary caches of its nixConfig are used.
+    pub caches: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,10 +317,12 @@ impl Config {
                             expected: "a list of module names",
                         })?,
                 };
+                let caches = input.get("caches").and_then(Item::as_bool).unwrap_or(false);
                 Ok(InputEntry {
                     name: name.to_owned(),
                     url: url.to_owned(),
                     modules,
+                    caches,
                 })
             })
             .collect()

@@ -8,6 +8,10 @@
 {
   scope,
   userRecipes ? { },
+  # What the inputs of installed packages bring (inputs.nix): their recipes,
+  # and those installed as a whole (`shojiwm#`).
+  flakeRecipes ? { },
+  wholeFlakes ? [ ],
 }:
 {
   config,
@@ -38,10 +42,29 @@ let
   table = recipeLib.table [
     (readToml (recipeDir + "/generated.toml"))
     (readToml (recipeDir + "/curated.toml"))
+    flakeRecipes
     userRecipes
   ];
 
   usable = lib.filterAttrs (_: recipeLib.available options) table;
+  # Recipes worked out for the flakes installed as a whole that bring none
+  # (recipes.nix forFlake). Their `install` is a fixed one, so they stay out
+  # of the install targets below.
+  auto = builtins.listToAttrs (
+    lib.concatMap (
+      flake:
+      let
+        recipe = recipeLib.forFlake {
+          inherit options;
+          inherit (flake) name modules;
+          find = recipeLib.find usable;
+        };
+        own = recipeLib.find usable "${flake.name}#" != null || recipeLib.find usable "${flake.name}#default" != null;
+      in
+      lib.optional (!own && recipe != null) (lib.nameValuePair recipe.name recipe)
+    ) wholeFlakes
+  );
+  applicable = usable // auto;
   # A package pinned at a version (`nodejs@22`) has the recipe of its name,
   # if the recipe installs that package rather than one of its own.
   recipeOf =
@@ -50,7 +73,7 @@ let
       recipe = find (builtins.head (splitString "@" name));
     in
     if recipe != null && lib.hasInfix "@" name && !recipeLib.keepsVersion recipe then null else recipe;
-  findUsable = recipeOf (recipeLib.find usable);
+  findUsable = recipeOf (recipeLib.find applicable);
   findAny = recipeOf (recipeLib.find table);
 
   # lnix matches the messages thrown here to point at the package in
@@ -73,7 +96,7 @@ let
         if e.recipe == "plain" then
           null
         else if e.recipe != null then
-          usable.${e.recipe}
+          applicable.${e.recipe}
             or (throw "lightnix: recipe `${e.recipe}` for package `${e.name}` does not exist or does not apply to this nixpkgs")
         else
           findUsable e.name;
@@ -83,6 +106,16 @@ let
   packagesOf = recipeName: map (e: e.name) (filter (e: e.resolved != null && e.resolved.name == recipeName) entries);
 
   installTarget = e: if e.resolved == null then defaultInstall else e.resolved.install;
+
+  # A flake installed as a whole (`impermanence#`) may only bring modules.
+  hasPackage =
+    e:
+    let
+      parts = builtins.match "([^#]+)#(default)?" e.name;
+      flake = lightnixInputs.${builtins.head parts} or { };
+      system = pkgs.stdenv.hostPlatform.system;
+    in
+    parts == null || (flake.packages.${system} or { }) ? default || (flake.legacyPackages.${system} or { }) ? default;
 
   packageCtx = decode.context {
     inherit pkgs;
@@ -104,7 +137,7 @@ let
     map (
       target:
       lib.setAttrByPath (splitString "." target) (
-        map (decode.packageEntry packageCtx) (filter (e: installTarget e == target) entries)
+        map (decode.packageEntry packageCtx) (filter (e: installTarget e == target && hasPackage e) entries)
       )
     ) targets;
 
@@ -173,7 +206,7 @@ let
         mkMerge (map (p: decode.decodeOptionValue c option (substitute p value)) packages)
       ) ctx options recipe.set
     )
-  ) (lib.filterAttrs (_: r: r.set != { }) usable);
+  ) (lib.filterAttrs (_: r: r.set != { }) applicable);
 
   unfreeNames = lib.concatMap (
     name:

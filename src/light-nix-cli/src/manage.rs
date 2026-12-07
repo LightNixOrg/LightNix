@@ -17,6 +17,7 @@ use light_nix::system::{
 use light_nix_core::config::{self, Config, InputEntry, LIGHTNIX};
 use light_nix_core::diagnostic::{Diagnostic, Report};
 use light_nix_core::flake_lock::{self, Locked};
+use light_nix_core::flakeref;
 use light_nix_core::lock::{self, Lock, Pin};
 use light_nix_core::nix_imports::{self, ImportPatch};
 use light_nix_core::search::{self, Package};
@@ -612,6 +613,16 @@ pub fn install(
     announce_project(&system);
     // Packages are looked up with the Nix files of this lnix.
     refresh_bundle(&system)?;
+    if packages.iter().any(|p| flakeref::is_flake(p)) {
+        let (flakes, others): (Vec<&String>, Vec<&String>) = packages.iter().partition(|p| flakeref::is_flake(p));
+        if !others.is_empty() {
+            bail!(
+                "install the flakes ({}) on their own, apart from packages of nixpkgs",
+                flakes.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")
+            );
+        }
+        return crate::flakes::install(&system, config, &packages, &how, rebuild, yes);
+    }
     if !how.with.is_empty() && packages.len() != 1 {
         bail!("`--with` sets arguments of one package; install the others on their own");
     }
@@ -817,7 +828,16 @@ pub fn remove(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: bool
             .map(|p| p.name.clone())
             .collect()
     };
-    let missing: Vec<&str> = requested.iter().copied().filter(|n| matching(n).is_empty()).collect();
+    // A flake installed as a whole goes by its name or URL (`lnix remove
+    // shojiwm`), and its input with it.
+    let mut flakes: Vec<(Vec<String>, String)> = Vec::new();
+    let mut missing: Vec<&str> = Vec::new();
+    for name in requested.iter().copied().filter(|n| matching(n).is_empty()) {
+        match crate::flakes::removal(&config, name)? {
+            Some(removal) => flakes.push(removal),
+            None => missing.push(name),
+        }
+    }
     if !missing.is_empty() {
         let listed: Vec<&str> = listed.iter().map(|p| p.name.as_str()).collect();
         let problems = missing
@@ -833,7 +853,8 @@ pub fn remove(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: bool
         return Err(refusal(problems, "nothing was removed"));
     }
     let mut names: Vec<String> = Vec::new();
-    for name in requested.iter().flat_map(|n| matching(n)) {
+    let of_flakes = flakes.iter().flat_map(|(entries, _)| entries.iter().cloned());
+    for name in requested.iter().flat_map(|n| matching(n)).chain(of_flakes) {
         if !names.contains(&name) {
             names.push(name);
         }
@@ -842,6 +863,12 @@ pub fn remove(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: bool
     say!("Removing:");
     for name in &names {
         say!("  - {name}");
+    }
+    let inputs = config.inputs()?;
+    for (_, input) in &flakes {
+        if let Some(input) = inputs.iter().find(|i| &i.name == input) {
+            say!("  - the input {} ({})", input.name, input.url);
+        }
     }
     if !confirm(yes)? {
         return Ok(());
@@ -852,7 +879,19 @@ pub fn remove(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: bool
             config.remove_unfree(version::base(name))?;
         }
     }
-    apply(&system, &config, &rebuild)
+    let mut modules = false;
+    for (_, name) in &flakes {
+        modules |= inputs.iter().any(|i| &i.name == name && !i.modules.is_empty());
+        config.unset(&[LIGHTNIX, "inputs", name.as_str()]);
+    }
+    if !flakes.is_empty() && config.inputs()?.is_empty() {
+        config.unset(&[LIGHTNIX, "inputs"]);
+    }
+    apply(&system, &config, &rebuild)?;
+    if modules {
+        write_schema(&system);
+    }
+    Ok(())
 }
 
 /// What `lnix set` does with the value.
@@ -1112,13 +1151,20 @@ fn update_flake(system: &System, rebuild: &Rebuild, yes: bool) -> anyhow::Result
     for line in &lines {
         say!("{line}");
     }
-    // Packages at versions, looked for again in the updated nixpkgs.
+    // Packages at versions, looked for again in the updated nixpkgs, and the
+    // flakes of `lnix input`, locked again.
     let mut files = Vec::new();
-    if !version_specs(&config)?.is_empty() {
-        let locked = flake_lock::nixpkgs(&updated).with_context(|| format!("reading the updated {}", path.display()))?;
-        let tree = nixpkgs::realise_locked(&Nix::new(None, None), &locked)?;
-        let (file, pinned) = pin_versions(system, &config, None, Some(tree), Refresh::All)?;
-        if pinned.is_empty() {
+    let versioned = !version_specs(&config)?.is_empty();
+    if versioned || !config.inputs()?.is_empty() {
+        let tree = if versioned {
+            let locked =
+                flake_lock::nixpkgs(&updated).with_context(|| format!("reading the updated {}", path.display()))?;
+            Some(nixpkgs::realise_locked(&Nix::new(None, None), &locked)?)
+        } else {
+            None
+        };
+        let (file, pinned) = pin_versions(system, &config, None, tree, Refresh::All)?;
+        if versioned && pinned.is_empty() {
             say!("The packages pinned at versions are up to date");
         }
         report_pinned(&pinned);
@@ -1565,7 +1611,7 @@ fn print_recipe(recipe: &RecipeInfo, package: &str, user: Option<&str>) {
     flatten(&recipe.set, String::new(), &mut settings);
     for (path, value) in settings {
         let path = path.replace("${user}", user.unwrap_or("<user>"));
-        let value = value.replace("${package}", package);
+        let value = value.replace("${package}", package).replace("${user}", user.unwrap_or("<user>"));
         say!("        {path} = {value}");
     }
     match &recipe.install {
@@ -1621,7 +1667,7 @@ fn quoted(names: &[&str]) -> String {
 }
 
 /// The user who ran `sudo lnix ...`.
-fn sudo_user() -> Option<String> {
+pub(crate) fn sudo_user() -> Option<String> {
     std::env::var("SUDO_USER").ok().filter(|u| !u.is_empty() && u != "root")
 }
 
