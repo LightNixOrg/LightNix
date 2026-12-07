@@ -91,7 +91,7 @@ fn nearest_config(dir: &Path) -> Option<PathBuf> {
 
 /// Says which project a command works on, since it is found from the
 /// working directory.
-fn announce_project(system: &System) {
+pub(crate) fn announce_project(system: &System) {
     if system.scope == Scope::Project {
         say!("Project {}", system.dir.display());
     }
@@ -633,15 +633,16 @@ pub fn install(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: boo
         .collect();
     if !suggestions.is_empty() {
         if system.scope == Scope::Home {
-            say!(
-                "\nhome-manager modules for them, which also manage their configuration files \
-                 (`lnix set --user <option> true`):"
-            );
+            say!("\nhome-manager modules for them, which also manage their configuration files:");
         } else {
-            say!("\nRelated settings you may want (`lnix set <option> true`):");
+            say!("\nRelated services and modules you may want:");
         }
+        let user = if system.scope == Scope::Home { " --user" } else { "" };
         for option in suggestions {
-            say!("  {option}");
+            match option.strip_suffix(".enable") {
+                Some(module) => say!("  {option}  (`lnix enable{user} {module}`)"),
+                None => say!("  {option}  (`lnix set{user} {option} <value>`)"),
+            }
         }
     }
     if system.scope == Scope::Project {
@@ -706,15 +707,66 @@ pub fn remove(target: Target, packages: Vec<String>, rebuild: Rebuild, yes: bool
     apply(&system, &config, &rebuild)
 }
 
-pub fn set(target: Target, option: &str, value: &str, rebuild: Rebuild) -> anyhow::Result<()> {
+/// What `lnix set` does with the value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SetMode {
+    /// Set the option to it.
+    Replace,
+    /// Add it to the list option.
+    Add,
+    /// Remove it from the list option.
+    Remove,
+}
+
+/// `lnix set`. Unless `force`, the option must be in the option schema and
+/// the value valid for it, written as its type says: `26.05` is a string
+/// for a string option.
+pub fn set(
+    target: Target,
+    option: &str,
+    text: &str,
+    mode: SetMode,
+    force: bool,
+    rebuild: Rebuild,
+) -> anyhow::Result<()> {
     let system = target.system()?;
     let (_, mut config) = system.read_config()?;
     announce_project(&system);
     let path = config::parse_path(option)?;
     let path: Vec<&str> = path.iter().map(String::as_str).collect();
-    let value = config::parse_value(value);
-    say!("{option} = {}", value.to_string().trim());
-    config.set(&path, value)?;
+    let schema = if force { None } else { crate::options::load_schema(&system) };
+    let checked =
+        |element: bool| crate::options::checked_value(schema.as_ref(), &path, text, element);
+    let shown = crate::options::show_path(&path);
+    match mode {
+        SetMode::Replace => {
+            let value = checked(false).map_err(|p| refusal(vec![p], "nothing was changed"))?;
+            say!("{shown} = {}", value.to_string().trim());
+            config.set(&path, value)?;
+        }
+        SetMode::Add => {
+            let value = checked(true).map_err(|p| refusal(vec![p], "nothing was changed"))?;
+            let shown_value = value.to_string().trim().to_owned();
+            if !config.add_to_list(&path, value)? {
+                say!("{shown} has {shown_value} already");
+                return Ok(());
+            }
+            say!("{shown} += {shown_value}");
+        }
+        SetMode::Remove => {
+            // A value that is not valid for the option may still be in the
+            // list, to be removed.
+            let value = checked(true).unwrap_or_else(|_| config::parse_value(text));
+            let shown_value = value.to_string().trim().to_owned();
+            if !config.remove_from_list(&path, &value)? {
+                bail!(
+                    "`{shown}` of lightnix.toml does not have {shown_value} (values set elsewhere, \
+                     such as in configuration.nix, are changed there)"
+                );
+            }
+            say!("{shown} -= {shown_value}");
+        }
+    }
     apply(&system, &config, &rebuild)
 }
 
@@ -1000,7 +1052,7 @@ pub fn schema(target: Target) -> anyhow::Result<()> {
 
 /// Writes the schema after a change that makes it stale; it is only for
 /// editors, so failing to is a warning.
-fn write_schema(system: &System) {
+pub(crate) fn write_schema(system: &System) {
     say!("Writing the option schema for editors...");
     match system.write_schema() {
         Ok(written) => report_schema(&written),
@@ -1030,7 +1082,7 @@ fn report_schema(written: &system::SchemaWritten) {
 
 /// Writes lightnix.toml (and lnix.lock, for the packages of it pinned at a
 /// version) and rebuilds, restoring the files if the build fails.
-fn apply(system: &System, config: &Config, rebuild: &Rebuild) -> anyhow::Result<()> {
+pub(crate) fn apply(system: &System, config: &Config, rebuild: &Rebuild) -> anyhow::Result<()> {
     let (lock, _) = pin_versions(system, config, None, None, Refresh::Stale)?;
     apply_with_lock(system, config, lock, rebuild)
 }
@@ -1170,7 +1222,7 @@ fn refresh_bundle(system: &System) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn refusal(problems: Vec<Diagnostic>, afterword: &str) -> anyhow::Error {
+pub(crate) fn refusal(problems: Vec<Diagnostic>, afterword: &str) -> anyhow::Error {
     let mut report = Report::new();
     for problem in problems {
         report.push(problem);
@@ -1180,7 +1232,7 @@ fn refusal(problems: Vec<Diagnostic>, afterword: &str) -> anyhow::Error {
 
 /// What keeps a package from being installed; `index` is the package index,
 /// for offers in place of names that are not in nixpkgs.
-fn problem(info: &PackageInfo, index: Option<&[Package]>) -> Option<Diagnostic> {
+pub(crate) fn problem(info: &PackageInfo, index: Option<&[Package]>) -> Option<Diagnostic> {
     let name = &info.name;
     match info.status {
         PackageStatus::Missing => {
@@ -1282,7 +1334,7 @@ fn print_recipe(recipe: &RecipeInfo, user: Option<&str>) {
 
 /// Whether installing with `recipe` does more than install the package where
 /// packages go anyway (recipes that only suggest settings).
-fn applies(recipe: &RecipeInfo) -> bool {
+pub(crate) fn applies(recipe: &RecipeInfo) -> bool {
     recipe.description.is_some()
         || recipe.set.as_object().is_some_and(|set| !set.is_empty())
         || !is_default_install(&recipe.install)

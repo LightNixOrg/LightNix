@@ -3,27 +3,40 @@
 #   ... --arg deferredFile <file containing [<origin>, ...]>   to extract deferred submodules
 #   ... --arg configuration /etc/nixos/configuration.nix       to include the
 #       options its imports declare; it must import the LightNix library
+#   ... --arg flake /etc/nixos --argstr attr <host>            the same for
+#       `nixosConfigurations.<host>` of a flake, with the modules flake.nix adds
 {
   nixpkgs ? <nixpkgs>,
   system ? builtins.currentSystem,
   deferredFile ? null,
   configuration ? null,
+  flake ? null,
+  attr ? null,
 }:
 let
   lib = import (nixpkgs + "/lib");
-  eval = import (nixpkgs + "/nixos/lib/eval-config.nix") {
-    inherit system;
-    modules =
-      if configuration == null then
-        # The `[lightnix]` table, so that it is part of the schema.
-        [ ../nixos/options.nix ]
-      else
-        [
-          configuration
-          # Option declarations do not depend on definitions being valid.
-          { _module.check = lib.mkForce false; }
-        ];
+  # Option declarations do not depend on definitions being valid.
+  noCheck = {
+    _module.check = lib.mkForce false;
   };
+  eval =
+    if flake != null then
+      (builtins.getFlake (toString flake)).nixosConfigurations.${attr}.extendModules {
+        modules = [ noCheck ];
+      }
+    else
+      import (nixpkgs + "/nixos/lib/eval-config.nix") {
+        inherit system;
+        modules =
+          if configuration == null then
+            # The `[lightnix]` table, so that it is part of the schema.
+            [ ../nixos/options.nix ]
+          else
+            [
+              configuration
+              noCheck
+            ];
+      };
   extractor = import ./extract.nix { inherit lib; };
 in
 if deferredFile == null then

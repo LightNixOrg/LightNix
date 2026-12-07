@@ -528,6 +528,7 @@ dependencies = [
  "light-nix-core",
  "serde",
  "serde_json",
+ "toml_edit",
  "yansi",
 ]
 

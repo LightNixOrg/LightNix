@@ -30,7 +30,16 @@ let
     if lib.elem true allowUnfree then
       { allowUnfree = true; }
     else
-      { allowUnfreePredicate = pkg: lib.elem (lib.getName pkg) unfreeNames; };
+      {
+        # A wrapper and the package it wraps are one package to allow, as
+        # in ../lib/install.nix.
+        allowUnfreePredicate =
+          pkg:
+          let
+            name = lib.getName pkg;
+          in
+          lib.elem name unfreeNames || lib.elem (lib.removeSuffix "-unwrapped" name) unfreeNames;
+      };
   wantsUnfree = lib.elem true allowUnfree || unfreeNames != [ ];
   imported =
     if pkgs == null then

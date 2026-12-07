@@ -81,6 +81,10 @@ check "steam recipe enables programs.steam" b.programs.steam.enable
   b.nixpkgs.config.allowUnfreePredicate basic.pkgs.steam-unwrapped
   && !(b.nixpkgs.config.allowUnfreePredicate basic.pkgs.vscode)
 )
+++ check "allowUnfree allows what a package wraps" (
+  b.nixpkgs.config.allowUnfreePredicate { pname = "discord-unwrapped"; }
+  && !(b.nixpkgs.config.allowUnfreePredicate { pname = "vscode-unwrapped"; })
+)
 ++ check "packages at versions are installed" (
   lib.elem basic.pkgs.hello versions.environment.systemPackages
 )

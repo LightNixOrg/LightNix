@@ -7,11 +7,11 @@
 //! [`Nix::eval_batched`], so one broken module costs only its own submodule.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use light_nix_core::schema::raw::{Origin, RawDeferred, RawDocument, RawType};
 
-use crate::nix::{self, Nix, NixError};
+use crate::nix::{self, Arg, Nix, NixError};
 
 const FILES: &[(&str, &str)] = &[
     ("schema/extract.nix", include_str!("../../../nix/schema/extract.nix")),
@@ -40,6 +40,11 @@ pub struct Extractor {
     /// it must import the LightNix library. Without it, the schema has NixOS
     /// (or home-manager) and LightNix options only.
     pub configuration: Option<PathBuf>,
+    /// A flake (its directory) and the name of its configuration
+    /// (`nixosConfigurations.<name>` or `homeConfigurations.<name>`), whose
+    /// options are taken instead of `configuration`'s, with the modules
+    /// flake.nix adds.
+    pub flake: Option<(PathBuf, String)>,
     /// home-manager source tree, for [`Extractor::extract_home`];
     /// `<home-manager>` when `None`.
     pub home_manager: Option<PathBuf>,
@@ -56,6 +61,7 @@ impl Default for Extractor {
             nixpkgs: None,
             system: None,
             configuration: None,
+            flake: None,
             home_manager: None,
             jobs: nix::default_jobs(),
             max_rounds: 10,
@@ -81,20 +87,25 @@ pub struct ExtractReport {
 
 impl Extractor {
     pub fn extract_nixos(&self) -> Result<Extraction, NixError> {
-        let configuration = self.configuration.as_deref().map(|path| ("configuration", path));
-        self.extract("nixos.nix", configuration.as_slice())
+        self.extract("nixos.nix", &self.configuration_args())
     }
 
     /// The options of home-manager.
     pub fn extract_home(&self) -> Result<Extraction, NixError> {
-        let mut args = Vec::new();
-        if let Some(path) = &self.configuration {
-            args.push(("configuration", path.as_path()));
-        }
+        let mut args = self.configuration_args();
         if let Some(path) = &self.home_manager {
-            args.push(("homeManager", path.as_path()));
+            args.push(("homeManager", Arg::Path(path)));
         }
         self.extract("home.nix", &args)
+    }
+
+    /// `configuration`, or `flake` and `attr`, of `schema/*.nix`.
+    fn configuration_args(&self) -> Vec<(&'static str, Arg<'_>)> {
+        match (&self.flake, &self.configuration) {
+            (Some((dir, attr)), _) => vec![("flake", Arg::Path(dir)), ("attr", Arg::Str(attr))],
+            (None, Some(path)) => vec![("configuration", Arg::Path(path))],
+            (None, None) => Vec::new(),
+        }
     }
 
     /// The options of a project's development shell; `configuration` does
@@ -105,15 +116,19 @@ impl Extractor {
 
     /// Extracts with `schema/<entry>`, passing it `args` besides nixpkgs and
     /// system.
-    fn extract(&self, entry: &str, args: &[(&str, &Path)]) -> Result<Extraction, NixError> {
+    fn extract(&self, entry: &str, args: &[(&str, Arg)]) -> Result<Extraction, NixError> {
         let dir = nix::materialize(FILES)?;
         let mut entry = dir.path().join("schema").join(entry);
         if !args.is_empty() {
             // An entry with the arguments built in, since batched evaluations
             // pass only the batch.
             let mut given = String::new();
-            for (name, path) in args {
-                given += &format!("{name} = {}; ", nix::nix_path_expr(&std::path::absolute(path)?));
+            for (name, arg) in args {
+                let value = match arg {
+                    Arg::Path(path) => nix::nix_path_expr(&std::path::absolute(path)?),
+                    Arg::Str(text) => nix::nix_string(text),
+                };
+                given += &format!("{name} = {value}; ");
             }
             let wrapper = format!(
                 "{{ ... }}@args: import ./{} (args // {{ {given}}})\n",

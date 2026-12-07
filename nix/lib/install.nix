@@ -189,7 +189,14 @@ in
             { allowUnfree = true; }
           else
             mkIf (unfreeNames != [ ]) {
-              allowUnfreePredicate = pkg: lib.elem (lib.getName pkg) unfreeNames;
+              # A wrapper and the package it wraps (`discord` and
+              # `discord-unwrapped`) are one package to allow.
+              allowUnfreePredicate =
+                pkg:
+                let
+                  name = lib.getName pkg;
+                in
+                lib.elem name unfreeNames || lib.elem (lib.removeSuffix "-unwrapped" name) unfreeNames;
             };
 
         warnings = map (

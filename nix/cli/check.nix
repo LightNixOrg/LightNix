@@ -28,6 +28,11 @@
   configuration ? null,
   # home-manager source tree (home)
   homeManager ? null,
+  # A flake (its directory) to take the configuration from instead, with
+  # the modules flake.nix adds: `nixosConfigurations.<attr>` (nixos) or
+  # `homeConfigurations.<attr>` (home)
+  flake ? null,
+  attr ? null,
   toml,
 }:
 let
@@ -45,8 +50,25 @@ let
   noCheck = {
     _module.check = lib.mkForce false;
   };
+  flakeSource = if flake == null then null else builtins.getFlake (toString flake);
+  # Files of a flake are evaluated from its copy in the store; their
+  # locations are shown in the flake's own directory.
+  localFile =
+    file:
+    let
+      s = toString file;
+      store = toString flakeSource.outPath;
+    in
+    if flakeSource != null && lib.hasPrefix (store + "/") s then
+      toString flake + lib.removePrefix store s
+    else
+      s;
   eval =
-    if scope == "project" then
+    if flakeSource != null && scope == "nixos" then
+      flakeSource.nixosConfigurations.${attr}.extendModules { modules = [ noCheck ]; }
+    else if flakeSource != null && scope == "home" then
+      flakeSource.homeConfigurations.${attr}.extendModules { modules = [ noCheck ]; }
+    else if scope == "project" then
       import ../project/eval.nix {
         inherit nixpkgs system;
         files = [ toml ];
@@ -189,7 +211,7 @@ let
         ];
       definitions = tryEval (option.definitionsWithLocations or [ ]);
       defs = if definitions.success then definitions.value else [ ];
-      others = builtins.filter (d: toString d.file != toString toml) defs;
+      others = builtins.filter (d: localFile d.file != toString toml) defs;
       show =
         value:
         let
@@ -200,7 +222,7 @@ let
     if single && others != [ ] && lib.length defs > 1 && !(tryEval option.value).success then
       problem "conflict" path {
         others = map (d: {
-          file = toString d.file;
+          file = localFile d.file;
           value = show d.value;
         }) others;
       }

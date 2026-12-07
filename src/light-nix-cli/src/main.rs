@@ -16,6 +16,8 @@ use light_nix_core::schema::stats::Stats;
 #[macro_use]
 mod render;
 mod manage;
+mod options;
+mod query;
 mod search;
 
 #[derive(Parser)]
@@ -81,13 +83,69 @@ enum Command {
         #[arg(short, long)]
         yes: bool,
     },
+    /// List the packages lightnix.toml installs
+    List {
+        /// Print the packages as a JSON array
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        target: manage::Target,
+    },
+    /// Show what nixpkgs says about packages, and how lnix installs them
+    Info {
+        /// Attribute paths in nixpkgs
+        #[arg(required = true)]
+        packages: Vec<String>,
+        #[command(flatten)]
+        target: manage::Target,
+    },
+    /// Enable services and modules and rebuild, e.g. `lnix enable openssh`
+    /// (services.openssh), `lnix enable ly` (services.displayManager.ly)
+    Enable {
+        /// Module paths, the last name of one, or packages whose service to enable
+        #[arg(required = true)]
+        names: Vec<String>,
+        #[command(flatten)]
+        target: manage::Target,
+        #[command(flatten)]
+        rebuild: manage::Rebuild,
+    },
+    /// Disable services and modules and rebuild
+    Disable {
+        #[arg(required = true)]
+        names: Vec<String>,
+        #[command(flatten)]
+        target: manage::Target,
+        #[command(flatten)]
+        rebuild: manage::Rebuild,
+    },
+    /// Show an option: what it does, its setting in lightnix.toml and its
+    /// value in the configuration
+    Get {
+        /// Dotted option path
+        option: String,
+        #[command(flatten)]
+        target: manage::Target,
+    },
     /// Set an option in lightnix.toml and rebuild, e.g.
-    /// `lnix set services.openssh.enable true`
+    /// `lnix set services.openssh.enable true`,
+    /// `lnix set --add users.users.alice.extraGroups video`
     Set {
         /// Dotted option path
         option: String,
-        /// A TOML value (`true`, `22`, `["a", "b"]`); anything else is a string
+        /// The value, read as the option's type says: `true`, `22`,
+        /// `["a", "b"]`, or text (quoted or not)
         value: String,
+        /// Add the value to the list option instead
+        #[arg(long, conflicts_with = "remove")]
+        add: bool,
+        /// Remove the value from the list option instead
+        #[arg(long)]
+        remove: bool,
+        /// Set the option even if the option schema does not know it, or the
+        /// value is not one it takes
+        #[arg(long)]
+        force: bool,
         #[command(flatten)]
         target: manage::Target,
         #[command(flatten)]
@@ -151,12 +209,33 @@ enum Command {
         #[command(flatten)]
         target: manage::Target,
     },
+    /// Find options
+    #[command(subcommand)]
+    Option(OptionCommand),
     /// The option schema of lightnix.toml for editors, and schema tooling
     #[command(subcommand)]
     Schema(SchemaCommand),
     /// Recipe tooling
     #[command(subcommand)]
     Recipe(RecipeCommand),
+}
+
+#[derive(Subcommand)]
+enum OptionCommand {
+    /// Search the options of the configuration, e.g. `lnix option search ssh`
+    Search {
+        /// Words that must all appear in an option's path or description
+        #[arg(required = true)]
+        terms: Vec<String>,
+        /// Show at most this many options (0: all)
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+        /// Print the options as a JSON array
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        target: manage::Target,
+    },
 }
 
 #[derive(Subcommand)]
@@ -275,12 +354,27 @@ fn run(command: Command) -> anyhow::Result<()> {
             rebuild,
             yes,
         } => manage::remove(target, packages, rebuild, yes),
+        Command::List { json, target } => query::list(target, json),
+        Command::Info { packages, target } => query::info(target, packages),
+        Command::Enable { names, target, rebuild } => options::switch(target, names, true, rebuild),
+        Command::Disable { names, target, rebuild } => options::switch(target, names, false, rebuild),
+        Command::Get { option, target } => options::get(target, &option),
         Command::Set {
             option,
             value,
+            add,
+            remove,
+            force,
             target,
             rebuild,
-        } => manage::set(target, &option, &value, rebuild),
+        } => {
+            let mode = match (add, remove) {
+                (true, _) => manage::SetMode::Add,
+                (_, true) => manage::SetMode::Remove,
+                _ => manage::SetMode::Replace,
+            };
+            manage::set(target, &option, &value, mode, force, rebuild)
+        }
         Command::Unset {
             option,
             target,
@@ -305,6 +399,12 @@ fn run(command: Command) -> anyhow::Result<()> {
             limit,
             json,
         }),
+        Command::Option(OptionCommand::Search {
+            terms,
+            limit,
+            json,
+            target,
+        }) => options::search(target, terms, limit, json),
         Command::Schema(command) => schema(command),
         Command::Recipe(command) => recipe(command),
     }

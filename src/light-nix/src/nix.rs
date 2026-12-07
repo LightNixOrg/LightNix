@@ -86,7 +86,7 @@ impl Nix {
     }
 
     pub fn eval_with(&self, entry: &Path, args: &[(&str, Arg)]) -> Result<Vec<u8>, NixError> {
-        let mut command = Command::new("nix-instantiate");
+        let mut command = instantiate();
         command.args(["--eval", "--strict", "--json"]).arg(entry);
         if let Some(nixpkgs) = &self.nixpkgs {
             command.args(["--arg", "nixpkgs", &nix_path_expr(&std::path::absolute(nixpkgs)?)]);
@@ -105,7 +105,7 @@ impl Nix {
 
     /// Evaluates a standalone expression strictly to JSON.
     pub fn eval_expr(&self, expr: &str) -> Result<Vec<u8>, NixError> {
-        let mut command = Command::new("nix-instantiate");
+        let mut command = instantiate();
         command.args(["--eval", "--strict", "--json", "--expr", expr]);
         self.run(command)
     }
@@ -224,6 +224,14 @@ impl Nix {
             }
         }
     }
+}
+
+/// `nix-instantiate`, able to read flakes (`builtins.getFlake`) for the
+/// configurations that are flakes.
+pub fn instantiate() -> Command {
+    let mut command = Command::new("nix-instantiate");
+    command.args(["--extra-experimental-features", "nix-command flakes"]);
+    command
 }
 
 /// Default parallelism: each evaluation holds a full NixOS evaluation in

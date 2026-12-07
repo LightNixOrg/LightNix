@@ -173,6 +173,42 @@ impl Config {
         }
     }
 
+    /// Appends `value` to the list at `path`, creating it; returns false if
+    /// the list has it already.
+    pub fn add_to_list(&mut self, path: &[&str], value: Value) -> Result<bool, ConfigError> {
+        let array = self.array_mut(path)?;
+        if array.iter().any(|v| same_value(v, &value)) {
+            return Ok(false);
+        }
+        push(array, value);
+        Ok(true)
+    }
+
+    /// Removes `value` from the list at `path`, and the list once it is
+    /// empty; returns false if the list does not have it.
+    pub fn remove_from_list(&mut self, path: &[&str], value: &Value) -> Result<bool, ConfigError> {
+        let Some(item) = self.get(path) else {
+            return Ok(false);
+        };
+        let has = item
+            .as_array()
+            .ok_or_else(|| ConfigError::Unexpected {
+                path: path.join("."),
+                expected: "a list",
+            })?
+            .iter()
+            .any(|v| same_value(v, value));
+        if !has {
+            return Ok(false);
+        }
+        let array = self.array_mut(path)?;
+        remove_where(array, |v| same_value(v, value));
+        if array.is_empty() {
+            self.unset(path);
+        }
+        Ok(true)
+    }
+
     pub fn primary_user(&self) -> Option<&str> {
         self.get(&[LIGHTNIX, "primaryUser"])?.as_str()
     }
@@ -219,6 +255,19 @@ pub fn add_schema_directive(text: &str, schema: &str) -> Option<String> {
 /// TOML (`true`, `22`, `["a", "b"]`, `"quoted"`), a string otherwise.
 pub fn parse_value(value: &str) -> Value {
     value.parse::<Value>().unwrap_or_else(|_| value.into())
+}
+
+/// Whether two values are the same, however they are formatted.
+fn same_value(a: &Value, b: &Value) -> bool {
+    let plain = |v: &Value| {
+        let mut v = v.clone();
+        v.decor_mut().clear();
+        v.to_string()
+    };
+    match (a, b) {
+        (Value::String(a), Value::String(b)) => a.value() == b.value(),
+        _ => plain(a) == plain(b),
+    }
 }
 
 fn package_entry(value: &Value) -> Option<PackageEntry> {
@@ -674,5 +723,28 @@ isNormalUser = true
         // Only the comments that start the file count.
         let inside = "x = 1\n#:schema ./other.json\n";
         assert!(add_schema_directive(inside, "./lightnix/schema.json").is_some());
+    }
+
+    #[test]
+    fn adds_to_and_removes_from_lists() {
+        let groups = ["users", "users", "alice", "extraGroups"];
+        let out = edit("[users.users.alice]\nextraGroups = [\"wheel\"] # admin\n", |c| {
+            assert!(c.add_to_list(&groups, "video".into()).unwrap());
+            assert!(!c.add_to_list(&groups, "wheel".into()).unwrap());
+        });
+        assert_eq!(out, "[users.users.alice]\nextraGroups = [\"wheel\", \"video\"] # admin\n");
+
+        let out = edit(&out, |c| {
+            assert!(c.remove_from_list(&groups, &"wheel".into()).unwrap());
+            assert!(!c.remove_from_list(&groups, &"audio".into()).unwrap());
+        });
+        assert_eq!(out, "[users.users.alice]\nextraGroups = [\"video\"] # admin\n");
+
+        // The list goes once it is empty, and lists are created.
+        let out = edit(&out, |c| {
+            assert!(c.remove_from_list(&groups, &"video".into()).unwrap());
+            assert!(c.add_to_list(&["boot", "kernelParams"], "quiet".into()).unwrap());
+        });
+        assert_eq!(out, "[users.users.alice]\n\n[boot]\nkernelParams = [\"quiet\"]\n");
     }
 }

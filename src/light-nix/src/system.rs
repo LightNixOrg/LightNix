@@ -35,6 +35,7 @@ use light_nix_core::lock::{self, Lock, LockError};
 use light_nix_core::nix_imports::{self, ImportPatch};
 use light_nix_core::nix_log::Log;
 use light_nix_core::schema::json_schema::{self, JsonSchemaOptions};
+use light_nix_core::schema::lookup::OptionSchema;
 use light_nix_core::schema::model::Schema;
 use light_nix_core::suggest;
 use serde::{Deserialize, Serialize};
@@ -235,6 +236,9 @@ pub struct PackageInfo {
     pub insecure: bool,
     #[serde(default = "yes")]
     pub available: bool,
+    pub homepage: Option<String>,
+    pub license: Option<String>,
+    pub main_program: Option<String>,
     pub recipe: Option<RecipeInfo>,
 }
 
@@ -474,9 +478,21 @@ impl System {
         let file = configuration.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let import = format!("./{}", bundle::DIR_NAME);
         let imports_library = nix_imports::add_import(&read(&configuration)?, &import) == ImportPatch::Present;
+        // A flake's configuration has the modules flake.nix adds too.
+        let (flake, evaluated) = match self.flake_configuration() {
+            Ok(Some((dir, name))) if imports_library => {
+                let what = match self.scope {
+                    Scope::Home => format!("homeConfigurations.{}", nix_string(&name)),
+                    _ => format!("nixosConfigurations.{}", nix_string(&name)),
+                };
+                (Some((dir, name)), format!("{what} of flake.nix"))
+            }
+            _ => (None, file.clone()),
+        };
         let mut extractor = Extractor {
             nixpkgs: self.nixpkgs()?,
-            configuration: imports_library.then_some(configuration),
+            configuration: (imports_library && flake.is_none()).then_some(configuration),
+            flake,
             home_manager: match self.scope {
                 Scope::Home => self.home_manager()?,
                 _ => None,
@@ -490,9 +506,10 @@ impl System {
         let mut without_configuration = (!imports_library).then(|| format!("{file} does not import {import}"));
         let extraction = match extract(&extractor) {
             Ok(extraction) => extraction,
-            Err(error) if extractor.configuration.is_some() => {
-                without_configuration = Some(format!("evaluating {file} failed: {error}"));
+            Err(error) if extractor.configuration.is_some() || extractor.flake.is_some() => {
+                without_configuration = Some(format!("evaluating {evaluated} failed: {error}"));
                 extractor.configuration = None;
+                extractor.flake = None;
                 extract(&extractor)?
             }
             Err(error) => return Err(error.into()),
@@ -636,10 +653,9 @@ impl System {
         Err(SystemError::Diagnosed(report))
     }
 
-    /// Every problem in lightnix.toml that `nix/cli/check.nix` finds. With
-    /// flakes, configuration.nix (or home.nix) is evaluated without the
-    /// flake's arguments (such as `inputs`), which may keep this from finding
-    /// anything.
+    /// Every problem in lightnix.toml that `nix/cli/check.nix` finds. A
+    /// flake's configuration is taken from flake.nix, with the modules and
+    /// arguments it adds.
     pub fn check(&self, nixpkgs: Option<&Path>) -> Result<Vec<Problem>, SystemError> {
         let nix = Nix::new(nixpkgs.map(Path::to_owned), None);
         let (configuration, toml) = (self.configuration_path(), self.config_path());
@@ -647,8 +663,12 @@ impl System {
             Scope::Home => self.home_manager()?,
             _ => None,
         };
+        let flake = self.flake_configuration()?;
         let mut args = vec![("scope", Arg::Str(self.scope.name())), ("toml", Arg::Path(&toml))];
-        if self.scope != Scope::Project {
+        if let Some((dir, name)) = &flake {
+            args.push(("flake", Arg::Path(dir)));
+            args.push(("attr", Arg::Str(name)));
+        } else if self.scope != Scope::Project {
             args.push(("configuration", Arg::Path(&configuration)));
         }
         if let Some(path) = &home_manager {
@@ -656,6 +676,100 @@ impl System {
         }
         let output = nix.eval_with(&self.bundle_dir().join("cli/check.nix"), &args)?;
         Ok(serde_json::from_slice(&output).map_err(NixError::from)?)
+    }
+
+    /// The option schema written by [`Self::write_schema`], if there is one.
+    pub fn read_schema(&self) -> Result<Option<OptionSchema>, SystemError> {
+        let path = self.schema_path();
+        if !path.is_file() {
+            return Ok(None);
+        }
+        Ok(Some(OptionSchema::parse(&read(&path)?).map_err(NixError::from)?))
+    }
+
+    /// The value of the option at `path` in the evaluated configuration, or
+    /// `None` if there is nothing at that path. Packages, functions and
+    /// values that fail to evaluate are tagged objects (`{"_lnix":
+    /// "package", "name": ...}`), as in the schema; deep values are cut off
+    /// (`{"_lnix": "more"}`).
+    pub fn option_value(&self, path: &[&str]) -> Result<Option<serde_json::Value>, SystemError> {
+        self.ensure_initialized()?;
+        let nixpkgs = self.nixpkgs()?;
+        let flake = |dir: &Path| format!("(builtins.getFlake {})", nix_string(&absolute(dir).to_string_lossy()));
+        let config = match (self.scope, self.flake_configuration()?) {
+            (Scope::Nixos, Some((dir, host))) => {
+                format!("{}.nixosConfigurations.{}.config", flake(&dir), nix_string(&host))
+            }
+            (Scope::Home, Some((dir, name))) => {
+                format!("{}.homeConfigurations.{}.config", flake(&dir), nix_string(&name))
+            }
+            (Scope::Home, None) => format!("({}).config", self.home_expr(nixpkgs.as_deref())?),
+            (Scope::Project, _) => {
+                let path = |path: &Path| format!("({})", nix_path_expr(&absolute(path)));
+                let lock = self.lock_path();
+                format!(
+                    "(import {} {{ files = [ {} ]; nixpkgs = {}; lock = {}; }}).config",
+                    path(&self.bundle_dir().join("project/eval.nix")),
+                    path(&self.config_path()),
+                    nixpkgs.as_deref().map_or_else(|| "null".to_owned(), path),
+                    if lock.is_file() { path(&lock) } else { "null".to_owned() },
+                )
+            }
+            (Scope::Nixos, None) => "(import <nixpkgs/nixos> { }).config".to_owned(),
+        };
+        let path = serde_json::to_string(path).expect("strings serialize");
+        let expr = format!(
+            r#"
+let
+  config = {config};
+  get = builtins.foldl' (
+    found: key:
+    if found ? value && builtins.isAttrs found.value && found.value ? ${{key}} then
+      {{ value = found.value.${{key}}; }}
+    else
+      {{ }}
+  ) {{ value = config; }};
+  show =
+    depth: v:
+    let
+      r = builtins.tryEval v;
+      x = r.value;
+      isPackage = (builtins.tryEval (x.type or null == "derivation")).value;
+      name = builtins.tryEval (x.name or "?");
+    in
+    if !r.success then
+      {{ _lnix = "error"; }}
+    else if builtins.isFunction x then
+      {{ _lnix = "function"; }}
+    else if builtins.isPath x then
+      toString x
+    else if builtins.isAttrs x && isPackage then
+      {{ _lnix = "package"; name = if name.success then name.value else "?"; }}
+    else if (builtins.isAttrs x || builtins.isList x) && depth >= 4 then
+      {{ _lnix = "more"; }}
+    else if builtins.isAttrs x then
+      builtins.mapAttrs (_: show (depth + 1)) x
+    else if builtins.isList x then
+      map (show (depth + 1)) x
+    else
+      x;
+  found = get (builtins.fromJSON {path});
+in
+if found ? value then {{ value = show 0 found.value; }} else {{ }}
+"#,
+            path = nix_string(&path),
+        );
+        let mut command = crate::nix::instantiate();
+        command.args(["--eval", "--strict", "--json", "--expr", &expr]);
+        if self.scope == Scope::Nixos && !self.is_flake() {
+            command.args(self.nix_path_args(nixpkgs.as_deref()));
+        }
+        let output = command.output().map_err(NixError::spawn(&command))?;
+        if !output.status.success() {
+            return Err(NixError::Eval(crate::nix::last_error_line(&output.stderr)).into());
+        }
+        let mut result: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(NixError::from)?;
+        Ok(result.get_mut("value").map(serde_json::Value::take))
     }
 
     /// A Nix expression for the project's development shell.
@@ -687,9 +801,34 @@ impl System {
     /// The flake's home configuration: `homeConfigurations."<user>@<host>"`
     /// or `homeConfigurations."<user>"`, the ones home-manager looks for.
     fn home_flake_attr(&self) -> Result<String, SystemError> {
+        let name = self.home_configuration_name()?;
+        Ok(format!(
+            "{}#homeConfigurations.{}",
+            absolute(&self.dir).display(),
+            nix_string(&name)
+        ))
+    }
+
+    /// The flake and the name of its configuration this directory is about:
+    /// `nixosConfigurations.<host>` or `homeConfigurations.<name>`; `None`
+    /// unless it is a flake of NixOS or home-manager.
+    pub fn flake_configuration(&self) -> Result<Option<(PathBuf, String)>, SystemError> {
+        if !self.is_flake() {
+            return Ok(None);
+        }
+        let name = match self.scope {
+            Scope::Nixos => hostname(),
+            Scope::Home => self.home_configuration_name()?,
+            Scope::Project => return Ok(None),
+        };
+        Ok(Some((absolute(&self.dir), name)))
+    }
+
+    /// The name of the flake's home configuration (see [`Self::home_flake_attr`]).
+    fn home_configuration_name(&self) -> Result<String, SystemError> {
         let flake = absolute(&self.dir);
         if let Some(name) = self.home_configuration.get() {
-            return Ok(format!("{}#homeConfigurations.{}", flake.display(), nix_string(name)));
+            return Ok(name.clone());
         }
         let user = std::env::var("USER").unwrap_or_default();
         let candidates = [format!("{user}@{}", hostname()), user];
@@ -715,9 +854,8 @@ impl System {
                 names: names.join(" or homeConfigurations."),
             });
         };
-        let attr = format!("{}#homeConfigurations.{}", flake.display(), nix_string(&name));
-        let _ = self.home_configuration.set(name);
-        Ok(attr)
+        let _ = self.home_configuration.set(name.clone());
+        Ok(name)
     }
 
     /// The command that enters the project's development shell, running

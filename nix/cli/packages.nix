@@ -124,6 +124,20 @@ let
       broken = safe false (meta.broken or false);
       insecure = safe false ((meta.knownVulnerabilities or [ ]) != [ ]);
       available = safe true (meta.available or true);
+      homepage = safe null (
+        let
+          h = meta.homepage or null;
+        in
+        if builtins.isList h then lib.head h else h
+      );
+      license = safe null (
+        let
+          l = meta.license or null;
+          one = x: if builtins.isAttrs x then x.spdxId or x.shortName or x.fullName or null else x;
+        in
+        if builtins.isList l then lib.concatStringsSep ", " (builtins.filter builtins.isString (map one l)) else one l
+      );
+      mainProgram = safe null (meta.mainProgram or null);
       recipe = recipeInfo (findRecipe name);
     };
 in
