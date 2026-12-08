@@ -458,6 +458,7 @@ enum ExtractScope {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     render::set_format(cli.message_format);
+    light_nix::bundle::set_commands(commands_reference);
     match run(cli.command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -465,6 +466,32 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// lightnix/COMMANDS.md: the help of every command, for AI agents.
+fn commands_reference() -> String {
+    use clap::CommandFactory as _;
+    fn walk(command: &mut clap::Command, name: &str, out: &mut String) {
+        for sub in command.get_subcommands_mut() {
+            if sub.is_hide_set() || sub.get_name() == "help" {
+                continue;
+            }
+            let name = format!("{name} {}", sub.get_name());
+            let help = sub.render_long_help().to_string();
+            out.push_str(&format!("\n## `{name}`\n\n```text\n{}\n```\n", help.trim_end()));
+            walk(sub, &name, out);
+        }
+    }
+    let mut cli = Cli::command();
+    cli.build();
+    let mut out = format!(
+        "# lnix commands\n\n\
+         Written by lnix {} from its own help, which `lnix <command> --help` prints too. \
+         AGENTS.md next to this file explains LightNix.\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    walk(&mut cli, "lnix", &mut out);
+    out
 }
 
 fn run(command: Command) -> anyhow::Result<()> {

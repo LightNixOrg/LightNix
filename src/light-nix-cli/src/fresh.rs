@@ -141,7 +141,7 @@ pub fn init(system: &System, settings: Settings) -> anyhow::Result<()> {
     system::write_atomic(&system.configuration_path(), CONFIGURATION_NIX)?;
     system::write_atomic(&system.config_path(), &config.to_string())?;
     system::write_atomic(&system.lock_path(), &lock.to_toml())?;
-    system.write_bundle()?;
+    manage::report_entries(&system.write_bundle()?);
     manage::write_schema(system);
 
     let config_dir = absolute(dir);

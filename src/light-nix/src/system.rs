@@ -195,6 +195,39 @@ impl Scope {
         }
     }
 
+    /// The files of the library with what agents read in it.
+    fn bundle_contents(self) -> Vec<(String, std::borrow::Cow<'static, str>)> {
+        use std::borrow::Cow;
+        let mut files: Vec<(String, Cow<'static, str>)> = self
+            .bundle_files()
+            .iter()
+            .map(|(path, text)| ((*path).to_owned(), Cow::Borrowed(*text)))
+            .collect();
+        files.push((bundle::AGENTS_FILE.to_owned(), Cow::Borrowed(bundle::AGENTS)));
+        if let Some(commands) = bundle::commands() {
+            files.push((bundle::COMMANDS_FILE.to_owned(), Cow::Owned(commands)));
+        }
+        // A project's own repository is not burdened with the source.
+        if self != Scope::Project {
+            files.extend(
+                bundle::SOURCE
+                    .iter()
+                    .map(|(path, text)| (format!("{}/{path}", bundle::SOURCE_DIR), Cow::Borrowed(*text))),
+            );
+        }
+        files
+    }
+
+    /// The block of AGENTS.md next to lightnix.toml. A project's AGENTS.md
+    /// is about the project, not about how its shell is made.
+    fn agents_entry(self) -> Option<&'static str> {
+        match self {
+            Scope::Nixos => Some(bundle::ENTRY_NIXOS),
+            Scope::Home => Some(bundle::ENTRY_HOME),
+            Scope::Project => None,
+        }
+    }
+
     /// The hand-written Nix file that imports the library.
     pub fn configuration_file(self) -> Option<&'static str> {
         match self {
@@ -553,17 +586,45 @@ impl System {
     /// sees only the files git knows, so new files of a flake in a git
     /// repository are added to its index as intended (`git add -N`), as Nix
     /// would ask for.
+    ///
+    /// The library comes with what AI agents read: its AGENTS.md and
+    /// COMMANDS.md, the source of lnix (NixOS and home-manager), and a block
+    /// in AGENTS.md and CLAUDE.md next to lightnix.toml, where agents look.
+    /// Those two are made (or get the block) only along with the library's
+    /// AGENTS.md, so that once removed they stay removed; a block there is
+    /// kept up to date.
     pub fn write_bundle(&self) -> Result<BundleWritten, SystemError> {
         let dir = self.bundle_dir();
-        let files = self.scope.bundle_files();
-        let new: Vec<PathBuf> = files
+        let files = self.scope.bundle_contents();
+        let docs_are_new = !dir.join(bundle::AGENTS_FILE).exists();
+        let mut new: Vec<PathBuf> = files
             .iter()
             .map(|(path, _)| dir.join(path))
             .filter(|path| !path.exists())
             .collect();
-        let changed = bundle::write(&dir, files).map_err(|e| SystemError::io(&dir, e))?;
+        let changed = bundle::write(&dir, &files).map_err(|e| SystemError::io(&dir, e))?;
+        if self.scope != Scope::Project {
+            let source = dir.join(bundle::SOURCE_DIR);
+            let keep: std::collections::HashSet<&str> = bundle::SOURCE.iter().map(|(path, _)| *path).collect();
+            bundle::prune(&source, &keep).map_err(|e| SystemError::io(&source, e))?;
+        }
+
+        let mut entries = Vec::new();
+        if let Some(block) = self.scope.agents_entry() {
+            for (name, block) in [(bundle::ENTRY_FILE, block), (bundle::CLAUDE_FILE, bundle::CLAUDE_ENTRY)] {
+                let path = self.dir.join(name);
+                let old = std::fs::read_to_string(&path).ok();
+                if let Some(text) = bundle::entry_text(old.as_deref(), block, docs_are_new) {
+                    write_atomic(&path, &text)?;
+                    if old.is_none() {
+                        new.push(path.clone());
+                    }
+                    entries.push(path);
+                }
+            }
+        }
         let tracked = self.track(&new);
-        Ok(BundleWritten { changed, tracked })
+        Ok(BundleWritten { changed, entries, tracked })
     }
 
     /// Adds new files of a flake in a git repository to the git index as
@@ -1363,7 +1424,9 @@ in
 /// The outcome of [`System::write_bundle`].
 #[derive(Debug)]
 pub struct BundleWritten {
-    pub changed: Vec<&'static str>,
+    pub changed: Vec<String>,
+    /// AGENTS.md and CLAUDE.md next to lightnix.toml, when written.
+    pub entries: Vec<PathBuf>,
     /// Whether new files were added to git for the flake.
     pub tracked: bool,
 }

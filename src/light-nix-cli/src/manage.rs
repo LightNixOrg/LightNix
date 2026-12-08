@@ -311,7 +311,7 @@ pub fn init(args: InitArgs) -> anyhow::Result<()> {
     if !config_exists || directive.is_some() || lnix.is_some() {
         system::write_atomic(&system.config_path(), &config.to_string())?;
     }
-    system.write_bundle()?;
+    report_entries(&system.write_bundle()?);
     if let Some(lock) = &lock {
         system::write_atomic(&system.lock_path(), &lock.to_toml())?;
     }
@@ -454,7 +454,7 @@ fn init_project(args: InitArgs) -> anyhow::Result<()> {
     } else if let Some(text) = &directive {
         system::write_atomic(&system.config_path(), text)?;
     }
-    system.write_bundle()?;
+    report_entries(&system.write_bundle()?);
     if let Some(lock) = &lock {
         system::write_atomic(&system.lock_path(), &lock.to_toml())?;
     }
@@ -579,7 +579,7 @@ fn init_home(args: InitArgs) -> anyhow::Result<()> {
     } else if let Some(text) = &directive {
         system::write_atomic(&system.config_path(), text)?;
     }
-    system.write_bundle()?;
+    report_entries(&system.write_bundle()?);
     if let Some(lock) = &lock {
         system::write_atomic(&system.lock_path(), &lock.to_toml())?;
     }
@@ -1550,10 +1550,27 @@ pub(crate) fn refresh_bundle(system: &System) -> anyhow::Result<()> {
             written.changed.len()
         );
     }
+    report_entries(&written);
     if written.tracked {
         say!("Added its new files to git (`git add -N`): the flake only sees tracked files");
     }
     Ok(())
+}
+
+/// Says that AGENTS.md / CLAUDE.md next to lightnix.toml were written.
+pub(crate) fn report_entries(written: &light_nix::system::BundleWritten) {
+    if written.entries.is_empty() {
+        return;
+    }
+    let names: Vec<String> = written
+        .entries
+        .iter()
+        .filter_map(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    say!(
+        "Wrote the guide for AI agents in {} (lnix keeps its block up to date; the rest is yours)",
+        names.join(" and ")
+    );
 }
 
 pub(crate) fn refusal(problems: Vec<Diagnostic>, afterword: &str) -> anyhow::Error {
