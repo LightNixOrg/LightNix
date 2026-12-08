@@ -17,6 +17,7 @@ use light_nix_core::schema::stats::Stats;
 mod render;
 mod flakes;
 mod fresh;
+mod gc;
 mod history;
 mod inputs;
 mod manage;
@@ -229,6 +230,35 @@ enum Command {
         limit: usize,
         #[command(flatten)]
         target: manage::Target,
+    },
+    /// Free disk space: delete old generations of the system (with --user,
+    /// of home-manager), all but the newest 3 by default, then the store
+    /// paths nothing uses any more. The current and the booted generation
+    /// always stay, and `lnix rollback` still goes back: it builds again
+    Gc {
+        /// How many of the newest generations to keep, besides the current one
+        #[arg(long, default_value_t = 3)]
+        keep: usize,
+        /// Keep the generations of the last DAYS days too
+        #[arg(long, value_name = "DAYS")]
+        older_than: Option<u64>,
+        /// Delete all generations but the current (and the booted) one
+        #[arg(long, conflicts_with_all = ["keep", "older_than"])]
+        all: bool,
+        /// Also hard-link identical files in the store (nix-store --optimise)
+        #[arg(long)]
+        optimise: bool,
+        /// Only show what would be deleted
+        #[arg(long)]
+        dry_run: bool,
+        /// Your home-manager generations instead of the system's
+        #[arg(long)]
+        user: bool,
+        /// The generations of another profile
+        #[arg(long, hide = true, conflicts_with = "user")]
+        profile: Option<PathBuf>,
+        #[arg(short, long)]
+        yes: bool,
     },
     /// Go back to the configuration before the last change (or as entry ID
     /// of `lnix history` has it) and rebuild; repeat to go further back
@@ -512,6 +542,25 @@ fn run(command: Command) -> anyhow::Result<()> {
             yes,
         } => migrate::migrate(target, rebuild, dry_run, yes),
         Command::History { limit, target } => history::list(target, limit),
+        Command::Gc {
+            keep,
+            older_than,
+            all,
+            optimise,
+            dry_run,
+            user,
+            profile,
+            yes,
+        } => gc::gc(gc::GcArgs {
+            user,
+            profile,
+            keep,
+            older_than,
+            all,
+            optimise,
+            dry_run,
+            yes,
+        }),
         Command::Rollback {
             id,
             target,
