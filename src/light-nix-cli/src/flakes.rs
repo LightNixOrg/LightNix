@@ -352,7 +352,8 @@ pub(crate) fn self_install(config: &Config, url: &str) -> anyhow::Result<Option<
         bail!("lightnix.inputs has `{}` already, for {}", other.name, other.url);
     }
     say!("Locking lnix's flake ({})...", reference.url);
-    let locked = light_nix::inputs::lock(&reference.url, false)?;
+    // Its latest revision, not what Nix cached of the flake an hour ago.
+    let locked = light_nix::inputs::lock(&reference.url, true)?;
     Ok(Some(SelfInstall {
         name: reference.name,
         url: reference.url,

@@ -145,24 +145,24 @@ pub fn init(system: &System, settings: Settings) -> anyhow::Result<()> {
     manage::write_schema(system);
 
     let config_dir = absolute(dir);
-    say!("\nDone. Next:");
-    if root != Path::new("/") {
-        say!(
-            "  - install it: nixos-install --root {} -I nixpkgs={} -I nixos-config={}",
-            root.display(),
-            tree.display(),
-            config_dir.join("configuration.nix").display()
-        );
-        if let Some(user) = &user {
-            say!("  - set {user}'s password: nixos-enter --root {} -c 'passwd {user}'", root.display());
-        }
-        say!(
-            "  - after booting it: `sudo lnix install <package>`, `sudo lnix enable <service>`; \
-             the configuration is in /etc/nixos"
-        );
-    } else {
-        say!("  - `sudo lnix rebuild` to build and switch to it");
+    if root == Path::new("/") {
+        say!("\nDone.");
+        return manage::build_first(system, settings.lnix.as_deref(), lnix.is_some(), settings.yes);
     }
+    say!("\nDone. Next:");
+    say!(
+        "  - install it: nixos-install --root {} -I nixpkgs={} -I nixos-config={}",
+        root.display(),
+        tree.display(),
+        config_dir.join("configuration.nix").display()
+    );
+    if let Some(user) = &user {
+        say!("  - set {user}'s password: nixos-enter --root {} -c 'passwd {user}'", root.display());
+    }
+    say!(
+        "  - after booting it: `sudo lnix install <package>`, `sudo lnix enable <service>`; \
+         the configuration is in /etc/nixos"
+    );
     Ok(())
 }
 

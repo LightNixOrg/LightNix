@@ -319,22 +319,66 @@ pub fn init(args: InitArgs) -> anyhow::Result<()> {
         system::write_atomic(&configuration, text)?;
     }
     write_schema(&system);
+    // A flake sees only the files git knows.
+    let mut new_files = vec![system.config_path(), system.bundle_dir()];
+    if lock.is_some() {
+        new_files.push(system.lock_path());
+    }
+    if system.track(&new_files) {
+        say!("Added the new files to git (`git add --intent-to-add`): the flake only sees tracked files");
+    }
 
-    say!("\nDone. Next:");
+    say!("\nDone.");
     if patch == ImportPatch::NoImports {
-        say!("  - add `imports = [ {import} ];` to {}", configuration.display());
+        say!("Next: add `imports = [ {import} ];` to {}, then build the system", configuration.display());
+        return Ok(());
     }
-    if system.is_flake() {
-        let lock = if lock.is_some() { " lnix.lock" } else { "" };
-        say!("  - `git add lightnix.toml lightnix{lock}` (flakes only see tracked files)");
+    build_first(&system, args.lnix.as_deref(), lnix.is_some(), args.yes)
+}
+
+/// The end of `lnix init`: the system is to be built with LightNix. When
+/// lnix is not a command of the system yet (it ran with `nix run`), the
+/// running system is built now (asking first), which installs lnix; other
+/// configurations get the command that builds them without it.
+pub(crate) fn build_first(system: &System, lnix_from: Option<&str>, installs_lnix: bool, yes: bool) -> anyhow::Result<()> {
+    let nix_run = format!(
+        "sudo nix --extra-experimental-features 'nix-command flakes' run {} -- rebuild",
+        lnix_from.unwrap_or(crate::flakes::LNIX_FLAKE)
+    );
+    if lnix_on_path() {
+        let with = if installs_lnix { ", and lnix with it" } else { "" };
+        say!("Next: `sudo lnix rebuild` to build the system with LightNix{with}");
+        say!("      then `sudo lnix install <package>` to install packages");
+        return Ok(());
     }
-    if lnix.is_some() {
-        say!("  - `sudo lnix rebuild` to build the system with LightNix, and lnix with it (from source)");
-    } else {
-        say!("  - `sudo lnix rebuild` to build the system with LightNix");
+    let running = system.scope == Scope::Nixos
+        && std::fs::canonicalize(&system.dir).ok() == std::fs::canonicalize(NIXOS_DIR).ok();
+    if !(running && installs_lnix) {
+        say!("Next: build the system with `{nix_run}` (lnix is not a command of this system)");
+        return Ok(());
     }
-    say!("  - `sudo lnix install <package>` to install packages");
-    Ok(())
+    say!("lnix is not a command of this system yet: building the system with LightNix installs it");
+    say!("(the first time, lnix is built from source too).");
+    if asks(yes) && !ask("Build the system and switch to it now?")? {
+        say!("Later: `{nix_run}`");
+        return Ok(());
+    }
+    announce(system, Action::Switch);
+    match system.rebuild(Action::Switch) {
+        Ok(evaluation) => {
+            finish(system, &evaluation, Action::Switch);
+            say!("\nlnix is installed: `sudo lnix install <package>` installs packages, `lnix --help` shows the rest");
+            Ok(())
+        }
+        Err(error) => Err(anyhow::Error::new(error).context(Afterword(format!(
+            "the configuration is written; build it again with `{nix_run}`"
+        )))),
+    }
+}
+
+/// Whether `lnix` is a command of PATH.
+fn lnix_on_path() -> bool {
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("lnix").is_file()))
 }
 
 /// lnix itself to install into a configuration from the flake `url`
