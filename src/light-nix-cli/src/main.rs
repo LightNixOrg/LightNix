@@ -21,6 +21,7 @@ mod history;
 mod inputs;
 mod manage;
 mod migrate;
+mod migrate_flake;
 mod options;
 mod query;
 mod search;
@@ -198,7 +199,10 @@ enum Command {
     },
     /// Move the settings of configuration.nix (with --user home.nix) that
     /// are written out literally to lightnix.toml, checking that the
-    /// configuration stays the same
+    /// configuration stays the same. Of a flake, also the modules of its
+    /// inputs that flake.nix imports (`shojiwm.nixosModules.default`), which
+    /// become lightnix.inputs pinned where flake.lock has them, and the
+    /// settings written out in flake.nix
     Migrate {
         /// Only show what would move
         #[arg(long)]

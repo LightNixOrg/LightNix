@@ -353,30 +353,35 @@ impl Analysis {
     /// What to cut for `range`: whole lines, with the comment above, when it
     /// has its lines to itself; otherwise it and the space after it.
     fn removal_span(&self, range: TextRange) -> (usize, usize) {
-        let source = &self.source;
-        let start: usize = range.start().into();
-        let end: usize = range.end().into();
-        let line_start = source[..start].rfind('\n').map_or(0, |i| i + 1);
-        let line_end = source[end..].find('\n').map_or(source.len(), |i| end + i + 1);
-        let before = &source[line_start..start];
-        let after = source[end..line_end].trim();
-        if before.trim().is_empty() && (after.is_empty() || after.starts_with('#')) {
-            let mut first = line_start;
-            // The comment lines right above belong to it.
-            while first > 0 {
-                let previous_start = source[..first - 1].rfind('\n').map_or(0, |i| i + 1);
-                if source[previous_start..first].trim().starts_with('#') {
-                    first = previous_start;
-                } else {
-                    break;
-                }
+        removal_span(&self.source, range)
+    }
+}
+
+/// What to cut of `source` for `range`: whole lines, with the comment above,
+/// when it has its lines to itself; otherwise it and the space after it.
+pub(crate) fn removal_span(source: &str, range: TextRange) -> (usize, usize) {
+    let start: usize = range.start().into();
+    let end: usize = range.end().into();
+    let line_start = source[..start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = source[end..].find('\n').map_or(source.len(), |i| end + i + 1);
+    let before = &source[line_start..start];
+    let after = source[end..line_end].trim();
+    if before.trim().is_empty() && (after.is_empty() || after.starts_with('#')) {
+        let mut first = line_start;
+        // The comment lines right above belong to it.
+        while first > 0 {
+            let previous_start = source[..first - 1].rfind('\n').map_or(0, |i| i + 1);
+            if source[previous_start..first].trim().starts_with('#') {
+                first = previous_start;
+            } else {
+                break;
             }
-            (first, line_end)
-        } else {
-            let rest = &source[end..];
-            let space = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-            (start, end + space)
         }
+        (first, line_end)
+    } else {
+        let rest = &source[end..];
+        let space = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+        (start, end + space)
     }
 }
 
@@ -407,7 +412,7 @@ fn removed(binding: &Binding, moved: &HashSet<usize>) -> bool {
 
 /// At most one blank line in a row, and none right inside brackets, as
 /// removing lines can leave them.
-fn collapse_blank_lines(text: &str) -> String {
+pub(crate) fn collapse_blank_lines(text: &str) -> String {
     let mut lines: Vec<&str> = Vec::new();
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim();
@@ -431,7 +436,7 @@ enum Conv {
     Package(PackageRef),
 }
 
-fn strip_parens(mut expr: ast::Expr) -> ast::Expr {
+pub(crate) fn strip_parens(mut expr: ast::Expr) -> ast::Expr {
     while let ast::Expr::Paren(paren) = &expr {
         match paren.expr() {
             Some(inner) => expr = inner,
@@ -458,12 +463,12 @@ fn is_pkgs(expr: Option<ast::Expr>) -> bool {
     matches!(expr.map(strip_parens), Some(ast::Expr::Ident(ident)) if ident_text(&ident).as_deref() == Some("pkgs"))
 }
 
-fn ident_text(ident: &ast::Ident) -> Option<String> {
+pub(crate) fn ident_text(ident: &ast::Ident) -> Option<String> {
     ident.ident_token().map(|t| t.text().to_owned())
 }
 
 /// A name written out: `foo`, `"foo"`.
-fn static_attr(attr: &ast::Attr) -> Option<String> {
+pub(crate) fn static_attr(attr: &ast::Attr) -> Option<String> {
     match attr {
         ast::Attr::Ident(ident) => ident_text(ident),
         ast::Attr::Str(string) => static_string(string),
@@ -471,7 +476,7 @@ fn static_attr(attr: &ast::Attr) -> Option<String> {
     }
 }
 
-fn static_string(string: &ast::Str) -> Option<String> {
+pub(crate) fn static_string(string: &ast::Str) -> Option<String> {
     let mut text = String::new();
     for part in string.normalized_parts() {
         match part {

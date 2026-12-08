@@ -811,49 +811,131 @@ if found ? value then {{ value = show 0 found.value; }} else {{ }}
         let config = self.config_expr()?;
         let paths = serde_json::to_string(paths).expect("strings serialize");
         let expr = format!(
-            r#"
-let
-  config = {config};
-  get = builtins.foldl' (
-    found: key:
-    if found ? value && builtins.isAttrs found.value && found.value ? ${{key}} then
-      {{ value = found.value.${{key}}; }}
-    else
-      {{ }}
-  ) {{ value = config; }};
-  show =
-    depth: v:
-    let
-      r = builtins.tryEval v;
-      x = r.value;
-      isPackage = (builtins.tryEval (builtins.isAttrs x && x.type or null == "derivation")).value;
-      out = builtins.tryEval (toString x.outPath);
-    in
-    if !r.success then
-      {{ _lnix = "error"; }}
-    else if builtins.isFunction x then
-      {{ _lnix = "function"; }}
-    else if builtins.isPath x then
-      toString x
-    else if isPackage then
-      {{ _drv = if out.success then out.value else "?"; }}
-    else if (builtins.isAttrs x || builtins.isList x) && depth >= 8 then
-      {{ _lnix = "deep"; }}
-    else if builtins.isAttrs x then
-      builtins.mapAttrs (_: show (depth + 1)) x
-    else if builtins.isList x then
-      map (show (depth + 1)) x
-    else
-      x;
-in
-map (path: let found = get path; in if found ? value then show 0 found.value else {{ _lnix = "unset"; }}) (
-  builtins.fromJSON {paths}
-)
-"#,
+            "let\n  config = {config};\n{FINGERPRINT}\nin\nmap fingerprint (builtins.fromJSON {paths})",
             paths = nix_string(&paths),
         );
         let result = self.eval_config(&expr)?;
         Ok(serde_json::from_value(result).map_err(NixError::from)?)
+    }
+
+    /// The options that the NixOS modules `modules` (the locked reference
+    /// of a flake, and the name of its module) define, read from the
+    /// definitions they make (through `mkIf`, `mkMerge` and `imports`, down
+    /// to the options), then `extra`, with their [`Self::fingerprint`]s.
+    pub fn defined_fingerprint(
+        &self,
+        modules: &[(String, String)],
+        extra: &[Vec<String>],
+    ) -> Result<(Vec<Vec<String>>, Vec<serde_json::Value>), SystemError> {
+        let evaluated = self.evaluated_expr()?;
+        let modules: Vec<serde_json::Value> = modules
+            .iter()
+            .map(|(locked, module)| serde_json::json!({ "locked": locked, "module": module }))
+            .collect();
+        let modules = serde_json::to_string(&modules).expect("strings serialize");
+        let extra = serde_json::to_string(extra).expect("strings serialize");
+        let expr = format!(
+            r#"let
+  evaluated = {evaluated};
+  inherit (evaluated) config options;
+{FINGERPRINT}
+  lib = evaluated._module.args.pkgs.lib;
+  modules = map (m: (builtins.getFlake m.locked).nixosModules.${{m.module}}) (builtins.fromJSON {modules});
+  args = evaluated._module.args // (evaluated._module.specialArgs or {{ }}) // {{ inherit config options lib; }};
+  isOption = x: builtins.isAttrs x && (x._type or null) == "option";
+  structure = [ "imports" "options" "config" "_file" "key" "disabledModules" "meta" "freeformType" "_class" ];
+  call =
+    f:
+    f (
+      builtins.mapAttrs (n: _: args.${{n}}) (
+        lib.filterAttrs (n: hasDefault: args ? ${{n}} || !hasDefault) (builtins.functionArgs f)
+      )
+    );
+  load =
+    m:
+    if builtins.isPath m || builtins.isString m then
+      load (import m)
+    else if builtins.isFunction m then
+      call m
+    else
+      m;
+  definedBy =
+    m:
+    let
+      r = load m;
+    in
+    builtins.concatMap definedBy (r.imports or [ ])
+    ++ walk [ ] options (
+      if r ? config then
+        r.config
+      else if r ? options then
+        {{ }}
+      else
+        removeAttrs r structure
+    );
+  # A definition without mkIf, mkMerge, ...: the sets it is made of.
+  unwrap =
+    v:
+    let
+      t = if builtins.isAttrs v then v._type or null else null;
+    in
+    if t == "if" || t == "override" || t == "order" then
+      unwrap v.content
+    else if t == "merge" then
+      builtins.concatMap unwrap v.contents
+    else if builtins.isAttrs v && t == null then
+      [ v ]
+    else
+      [ ];
+  # Of an attribute set of submodules (systemd.services), only the entries
+  # the module defines: the others can differ by the order of definitions.
+  entries =
+    prefix: opts: v:
+    let
+      sets = unwrap v;
+    in
+    if builtins.elem (opts.type.name or "") [ "attrsOf" "lazyAttrsOf" ] && sets != [ ] then
+      builtins.concatMap (s: map (n: prefix ++ [ n ]) (builtins.attrNames s)) sets
+    else
+      [ prefix ];
+  walk =
+    prefix: opts: v:
+    let
+      t = if builtins.isAttrs v then v._type or null else null;
+    in
+    if isOption opts then
+      entries prefix opts v
+    else if t == "if" || t == "override" || t == "order" then
+      walk prefix opts v.content
+    else if t == "merge" then
+      builtins.concatMap (walk prefix opts) v.contents
+    else if builtins.isAttrs v && builtins.isAttrs opts then
+      builtins.concatMap (
+        n: if opts ? ${{n}} then walk (prefix ++ [ n ]) opts.${{n}} v.${{n}} else [ (prefix ++ [ n ]) ]
+      ) (builtins.attrNames v)
+    else
+      [ prefix ];
+  # Assertions hold when the system evaluates; their messages and warnings
+  # need not evaluate at all.
+  checks = [ [ "assertions" ] [ "warnings" ] ];
+  paths = lib.subtractLists checks (
+    lib.unique (builtins.concatMap definedBy modules ++ builtins.fromJSON {extra})
+  );
+in
+{{
+  inherit paths;
+  values = map fingerprint paths;
+}}"#,
+            modules = nix_string(&modules),
+            extra = nix_string(&extra),
+        );
+        #[derive(Deserialize)]
+        struct Defined {
+            paths: Vec<Vec<String>>,
+            values: Vec<serde_json::Value>,
+        }
+        let result: Defined = serde_json::from_value(self.eval_config(&expr)?).map_err(NixError::from)?;
+        Ok((result.paths, result.values))
     }
 
     /// Evaluates `expr`, which uses [`System::config_expr`], to JSON.
@@ -874,29 +956,35 @@ map (path: let found = get path; in if found ? value then show 0 found.value els
 
     /// A Nix expression for the `config` of the configuration.
     fn config_expr(&self) -> Result<String, SystemError> {
+        Ok(format!("{}.config", self.evaluated_expr()?))
+    }
+
+    /// A Nix expression for the evaluated configuration, with `config` and
+    /// `options`.
+    fn evaluated_expr(&self) -> Result<String, SystemError> {
         self.ensure_initialized()?;
         let nixpkgs = self.nixpkgs()?;
         let flake = |dir: &Path| format!("(builtins.getFlake {})", nix_string(&absolute(dir).to_string_lossy()));
         let config = match (self.scope, self.flake_configuration()?) {
             (Scope::Nixos, Some((dir, host))) => {
-                format!("{}.nixosConfigurations.{}.config", flake(&dir), nix_string(&host))
+                format!("{}.nixosConfigurations.{}", flake(&dir), nix_string(&host))
             }
             (Scope::Home, Some((dir, name))) => {
-                format!("{}.homeConfigurations.{}.config", flake(&dir), nix_string(&name))
+                format!("{}.homeConfigurations.{}", flake(&dir), nix_string(&name))
             }
-            (Scope::Home, None) => format!("({}).config", self.home_expr(nixpkgs.as_deref())?),
+            (Scope::Home, None) => format!("({})", self.home_expr(nixpkgs.as_deref())?),
             (Scope::Project, _) => {
                 let path = |path: &Path| format!("({})", nix_path_expr(&absolute(path)));
                 let lock = self.lock_path();
                 format!(
-                    "(import {} {{ files = [ {} ]; nixpkgs = {}; lock = {}; }}).config",
+                    "(import {} {{ files = [ {} ]; nixpkgs = {}; lock = {}; }})",
                     path(&self.bundle_dir().join("project/eval.nix")),
                     path(&self.config_path()),
                     nixpkgs.as_deref().map_or_else(|| "null".to_owned(), path),
                     if lock.is_file() { path(&lock) } else { "null".to_owned() },
                 )
             }
-            (Scope::Nixos, None) => "(import <nixpkgs/nixos> { }).config".to_owned(),
+            (Scope::Nixos, None) => "(import <nixpkgs/nixos> { })".to_owned(),
         };
         Ok(config)
     }
@@ -1444,3 +1532,38 @@ packages = []
         schema = bundle::schema_reference(bundle::DIR_NAME),
     )
 }
+
+/// Nix bindings: `fingerprint path`, the value of the option at `path` of
+/// `config` as [`System::fingerprint`] describes it.
+const FINGERPRINT: &str = r#"  get = builtins.foldl' (
+    found: key:
+    if found ? value && builtins.isAttrs found.value && found.value ? ${key} then
+      { value = found.value.${key}; }
+    else
+      { }
+  ) { value = config; };
+  show =
+    depth: v:
+    let
+      r = builtins.tryEval v;
+      x = r.value;
+      isPackage = (builtins.tryEval (builtins.isAttrs x && x.type or null == "derivation")).value;
+      out = builtins.tryEval (toString x.outPath);
+    in
+    if !r.success then
+      { _lnix = "error"; }
+    else if builtins.isFunction x then
+      { _lnix = "function"; }
+    else if builtins.isPath x then
+      toString x
+    else if isPackage then
+      { _drv = if out.success then out.value else "?"; }
+    else if (builtins.isAttrs x || builtins.isList x) && depth >= 8 then
+      { _lnix = "deep"; }
+    else if builtins.isAttrs x then
+      builtins.mapAttrs (_: show (depth + 1)) x
+    else if builtins.isList x then
+      map (show (depth + 1)) x
+    else
+      x;
+  fingerprint = path: let found = get path; in if found ? value then show 0 found.value else { _lnix = "unset"; };"#;

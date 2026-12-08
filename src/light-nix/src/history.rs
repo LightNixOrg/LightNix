@@ -135,6 +135,8 @@ pub fn state_files(system: &System) -> Vec<(String, String)> {
     let mut paths = vec![system.config_path(), system.lock_path()];
     if system.is_flake() {
         paths.push(system.flake_lock_path());
+        // `lnix migrate` moves inputs out of it.
+        paths.push(system.dir.join("flake.nix"));
     }
     if system.scope.configuration_file().is_some() {
         paths.push(system.configuration_path());

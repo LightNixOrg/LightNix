@@ -52,6 +52,24 @@ pub fn lock(url: &str, refresh: bool) -> Result<Locked, NixError> {
     })
 }
 
+/// Pins the flake `url` at the source flake.lock has for it (`locked`, the
+/// attributes of its node): an input that moves from flake.nix to
+/// `lightnix.inputs` (`lnix migrate`) stays where it was.
+pub fn lock_at(url: &str, locked: &serde_json::Map<String, serde_json::Value>) -> Result<Locked, NixError> {
+    let attrs = serde_json::Value::Object(locked.clone()).to_string();
+    let expr = format!("builtins.flakeRefToString (builtins.fromJSON {})", nix_string(&attrs));
+    let mut command = crate::nix::instantiate();
+    command.args(["--eval", "--json", "--expr", &expr]);
+    let output = command.output().map_err(NixError::spawn(&command))?;
+    if !output.status.success() {
+        return Err(NixError::Eval(last_error_line(&output.stderr)));
+    }
+    let reference: String = serde_json::from_slice(&output.stdout)?;
+    let mut locked = lock(&reference, false)?;
+    locked.pin.url = url.to_owned();
+    Ok(locked)
+}
+
 /// What a flake provides to a configuration.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]

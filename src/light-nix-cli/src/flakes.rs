@@ -321,5 +321,6 @@ pub fn removal(config: &Config, arg: &str) -> anyhow::Result<Option<(Vec<String>
         .map(|p| p.name)
         .filter(|n| n.starts_with(&prefix))
         .collect();
-    Ok((!entries.is_empty()).then_some((entries, input.name)))
+    // An input of modules only (`lnix migrate` moves them so) goes too.
+    Ok((!entries.is_empty() || !input.modules.is_empty()).then_some((entries, input.name)))
 }

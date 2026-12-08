@@ -23,7 +23,7 @@ use serde_json::Value as Json;
 use crate::manage::{self, Rebuild, Target};
 
 /// How many times the migration is narrowed down before giving up.
-const ATTEMPTS: usize = 5;
+pub(crate) const ATTEMPTS: usize = 5;
 
 pub fn migrate(target: Target, rebuild: Rebuild, dry_run: bool, yes: bool) -> anyhow::Result<()> {
     let system = target.system()?;
@@ -32,12 +32,81 @@ pub fn migrate(target: Target, rebuild: Rebuild, dry_run: bool, yes: bool) -> an
         Scope::Home => "home.packages",
         Scope::Project => bail!("a project has no Nix configuration to migrate; its settings are in lightnix.toml"),
     };
-    let (_, config) = system.read_config()?;
+    let (toml_text, config) = system.read_config()?;
+    let nix_path = system.configuration_path();
+    manage::refresh_bundle(&system)?;
+    let moved = configuration(&system, &config, install)?;
+
+    // Then what flake.nix adds: the modules of its inputs, and settings.
+    let flake_nix = system.dir.join("flake.nix");
+    let flake = if system.scope == Scope::Nixos && system.is_flake() && flake_nix.is_file() {
+        let base: Vec<(PathBuf, String)> = match &moved {
+            Some(moved) => vec![(system.config_path(), moved.toml.clone()), (nix_path.clone(), moved.nix.clone())],
+            None => Vec::new(),
+        };
+        let toml = moved.as_ref().map_or(toml_text, |m| m.toml.clone());
+        crate::migrate_flake::plan(&system, &toml, &base)?
+    } else {
+        None
+    };
+    if moved.is_none() && flake.is_none() {
+        return Ok(());
+    }
+    if dry_run {
+        say!("Nothing was changed (--dry-run).");
+        return Ok(());
+    }
+    if !manage::confirm_change(yes)? {
+        return Ok(());
+    }
+    let file = display_name(&nix_path);
+    let mut names = vec!["lightnix.toml".to_owned()];
+    let mut files = Vec::new();
+    match (&moved, &flake) {
+        (_, Some(flake)) => files.push((system.config_path(), flake.toml.clone())),
+        (Some(moved), None) => files.push((system.config_path(), moved.toml.clone())),
+        (None, None) => unreachable!(),
+    }
+    if let Some(moved) = &moved {
+        files.push((nix_path, moved.nix.clone()));
+        names.push(file);
+    }
+    if let Some(flake) = &flake {
+        files.extend(flake.files.iter().cloned());
+        names.extend(flake.files.iter().map(|(path, _)| display_name(path)));
+    }
+    let identical = flake.is_none() && moved.as_ref().is_some_and(|m| m.identical);
+    let rebuild = if identical { Rebuild::none() } else { rebuild };
+    let label = match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => names.concat(),
+    };
+    manage::write_files(&system, &files, &rebuild, &label)?;
+    if identical {
+        say!("Nothing to rebuild: the system is the same. `lnix rollback` undoes the migration.");
+    }
+    if flake.is_some_and(|f| f.modules) {
+        manage::write_schema(&system);
+    }
+    Ok(())
+}
+
+/// What moves from configuration.nix (or home.nix), proven to keep the
+/// configuration as it is.
+struct Moved {
+    toml: String,
+    nix: String,
+    /// Whether the system is the very same derivation.
+    identical: bool,
+}
+
+/// Works out what of the Nix file moves to lightnix.toml, and says so;
+/// `None` when nothing does.
+fn configuration(system: &System, config: &Config, install: &str) -> anyhow::Result<Option<Moved>> {
     let nix_path = system.configuration_path();
     let nix_text = system::read(&nix_path)?;
     let file = display_name(&nix_path);
     let analysis = migrate::analyze(&nix_text).with_context(|| format!("reading {file}"))?;
-    manage::refresh_bundle(&system)?;
 
     // Packages are checked, and their recipes found, before anything moves.
     let mut names: Vec<String> = Vec::new();
@@ -54,7 +123,7 @@ pub fn migrate(target: Target, rebuild: Rebuild, dry_run: bool, yes: bool) -> an
         say!("Looking up {} package(s)...", names.len());
         system.query(&names)?.into_iter().map(|i| (i.name.clone(), i)).collect()
     };
-    let schema = crate::options::load_schema(&system);
+    let schema = crate::options::load_schema(system);
     let hints = Hints::builtin();
 
     let mut kept: Vec<(String, usize, String)> =
@@ -107,12 +176,12 @@ pub fn migrate(target: Target, rebuild: Rebuild, dry_run: bool, yes: bool) -> an
     if selected.is_empty() {
         say!("Nothing in {file} can move to lightnix.toml:");
         print_kept(&kept);
-        return Ok(());
+        return Ok(None);
     }
 
     // What to compare: every option a moved definition sets, and those the
     // recipes of moved packages set.
-    let user = config.primary_user().map(str::to_owned).or_else(|| home_user(&system));
+    let user = config.primary_user().map(str::to_owned).or_else(|| home_user(system));
     let mut paths: Vec<Vec<String>> = Vec::new();
     let mut add = |path: Vec<String>| {
         if !paths.contains(&path) {
@@ -163,10 +232,10 @@ pub fn migrate(target: Target, rebuild: Rebuild, dry_run: bool, yes: bool) -> an
     let all_recipes: BTreeSet<String> = touched.keys().cloned().collect();
     let mut outcome = None;
     for attempt in 1..=ATTEMPTS {
-        let (toml_text, nix_new) = build(&analysis, &selected, &listed, &config, &plain)?;
+        let (toml_text, nix_new) = build(&analysis, &selected, &listed, config, &plain)?;
         say!("Evaluating the migrated configuration{}...", if attempt > 1 { " again" } else { "" });
         let files = [(system.config_path(), toml_text.clone()), (nix_path.clone(), nix_new.clone())];
-        let result = with_files(&files, || {
+        let result = with_files(system, &files, || {
             let drv = system.evaluate()?;
             let after = system.fingerprint(&paths)?;
             Ok((drv, after))
@@ -275,16 +344,7 @@ pub fn migrate(target: Target, rebuild: Rebuild, dry_run: bool, yes: bool) -> an
                 say!("  {shown} = {names:?}");
             }
             Converted::Package(package) => say!("  {shown} = {:?}", package.name),
-            Converted::Value(value) => {
-                let text = value.to_string();
-                let text = text.trim();
-                let text = if text.contains('\n') || text.chars().count() > 70 {
-                    format!("{}…", text.chars().take(60).collect::<String>().replace('\n', "\\n"))
-                } else {
-                    text.to_owned()
-                };
-                say!("  {shown} = {text}");
-            }
+            Converted::Value(value) => say!("  {shown} = {}", show_value(value)),
         }
     }
     if !kept.is_empty() {
@@ -305,20 +365,11 @@ pub fn migrate(target: Target, rebuild: Rebuild, dry_run: bool, yes: bool) -> an
              the system differs only in the order of packages."
         );
     }
-    if dry_run {
-        say!("Nothing was changed (--dry-run).");
-        return Ok(());
-    }
-    if !manage::confirm_change(yes)? {
-        return Ok(());
-    }
-    let files = vec![(system.config_path(), toml_text), (nix_path, nix_new)];
-    let rebuild = if identical { Rebuild::none() } else { rebuild };
-    manage::write_files(&system, &files, &rebuild, &format!("lightnix.toml and {file}"))?;
-    if identical {
-        say!("Nothing to rebuild: the system is the same. `lnix rollback` undoes the migration.");
-    }
-    Ok(())
+    Ok(Some(Moved {
+        toml: toml_text,
+        nix: nix_new,
+        identical,
+    }))
 }
 
 /// The packages of a converted definition.
@@ -347,7 +398,7 @@ fn takes_packages(schema: Option<&OptionSchema>, hints: &Hints, path: &[String])
 }
 
 /// The option paths a recipe's `set` touches, with `${user}` filled in.
-fn recipe_paths(set: &Json, user: Option<&str>) -> Vec<Vec<String>> {
+pub(crate) fn recipe_paths(set: &Json, user: Option<&str>) -> Vec<Vec<String>> {
     fn walk(value: &Json, prefix: &mut Vec<String>, user: Option<&str>, out: &mut Vec<Vec<String>>) {
         match value {
             Json::Object(map) if !map.is_empty() => {
@@ -412,27 +463,58 @@ fn build(
     Ok((config.to_string(), analysis.rewrite(selected)))
 }
 
-/// Runs `f` with `files` written, then puts them back as they were.
-fn with_files<T>(
+/// Runs `f` with `files` written, then puts them back as they were (files
+/// that were not there go again).
+pub(crate) fn with_files<T>(
+    system: &System,
     files: &[(PathBuf, String)],
     f: impl FnOnce() -> Result<T, light_nix::system::SystemError>,
 ) -> anyhow::Result<Result<T, light_nix::system::SystemError>> {
-    let mut originals = Vec::new();
+    let mut originals: Vec<(PathBuf, Option<String>)> = Vec::new();
+    let restore = |originals: &[(PathBuf, Option<String>)]| -> anyhow::Result<()> {
+        for (path, original) in originals {
+            match original {
+                Some(text) => system::write_atomic(path, text)
+                    .with_context(|| format!("putting {} back; it has the migrated text now", path.display()))?,
+                None => std::fs::remove_file(path)
+                    .with_context(|| format!("removing {} again", path.display()))?,
+            }
+        }
+        Ok(())
+    };
     for (path, text) in files {
-        originals.push((path.clone(), system::read(path)?));
-        system::write_atomic(path, text)?;
+        let original = match std::fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("reading {}", path.display()))),
+        };
+        originals.push((path.clone(), original));
+        if let Err(error) = system::write_atomic(path, text) {
+            restore(&originals)?;
+            return Err(error.into());
+        }
     }
+    // A flake sees only the files git knows.
+    let new: Vec<PathBuf> = originals.iter().filter(|(_, o)| o.is_none()).map(|(p, _)| p.clone()).collect();
+    let tracked = system.track(&new);
     let result = f();
-    for (path, text) in &originals {
-        system::write_atomic(path, text)
-            .with_context(|| format!("putting {} back; it has the migrated text now", path.display()))?;
+    restore(&originals)?;
+    if tracked {
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&system.dir)
+            .args(["reset", "-q", "--"])
+            .args(&new)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
     Ok(result)
 }
 
 /// Whether two fingerprints are the same; lists of packages are compared
 /// without their order.
-fn same(a: &Json, b: &Json) -> bool {
+pub(crate) fn same(a: &Json, b: &Json) -> bool {
     if a == b {
         return true;
     }
@@ -449,7 +531,7 @@ fn same(a: &Json, b: &Json) -> bool {
     matches!((packages(a), packages(b)), (Some(a), Some(b)) if a == b)
 }
 
-fn print_kept(kept: &[(String, usize, String)]) {
+pub(crate) fn print_kept(kept: &[(String, usize, String)]) {
     let mut kept = kept.to_vec();
     kept.sort_by_key(|(_, line, _)| *line);
     for (path, line, reason) in kept {
@@ -458,6 +540,17 @@ fn print_kept(kept: &[(String, usize, String)]) {
     }
 }
 
-fn display_name(path: &std::path::Path) -> String {
+pub(crate) fn display_name(path: &std::path::Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// A TOML value for a line of a plan, cut short.
+pub(crate) fn show_value(value: &toml_edit::Value) -> String {
+    let text = value.to_string();
+    let text = text.trim();
+    if text.contains('\n') || text.chars().count() > 70 {
+        format!("{}…", text.chars().take(60).collect::<String>().replace('\n', "\\n"))
+    } else {
+        text.to_owned()
+    }
 }

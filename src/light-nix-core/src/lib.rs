@@ -2,6 +2,7 @@ pub mod config;
 pub mod diagnostic;
 pub mod explain;
 pub mod flake_lock;
+pub mod flake_migrate;
 pub mod flakeref;
 pub mod history;
 pub mod locate;
