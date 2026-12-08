@@ -61,6 +61,14 @@ enum Command {
         /// The main user of the machine (default: the user running sudo)
         #[arg(long, conflicts_with = "user")]
         primary_user: Option<String>,
+        /// The flake lnix installs itself from into the system, so that
+        /// `lnix update` updates it (default: github:LightNixOrg/LightNix;
+        /// a directory works too)
+        #[arg(long, value_name = "FLAKE", conflicts_with_all = ["user", "project"])]
+        lnix_from: Option<String>,
+        /// Do not install lnix itself into the system
+        #[arg(long, conflicts_with = "lnix_from")]
+        no_lnix: bool,
         /// Do not ask for confirmation
         #[arg(short, long)]
         yes: bool,
@@ -437,6 +445,8 @@ fn run(command: Command) -> anyhow::Result<()> {
             channel,
             rev,
             primary_user,
+            lnix_from,
+            no_lnix,
             yes,
             fresh,
         } => manage::init(manage::InitArgs {
@@ -445,6 +455,7 @@ fn run(command: Command) -> anyhow::Result<()> {
             channel,
             rev,
             primary_user,
+            lnix: (!no_lnix).then(|| lnix_from.unwrap_or_else(|| flakes::LNIX_FLAKE.to_owned())),
             yes,
             fresh,
         }),

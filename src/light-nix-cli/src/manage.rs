@@ -157,6 +157,8 @@ pub struct InitArgs {
     pub channel: Option<String>,
     pub rev: Option<String>,
     pub primary_user: Option<String>,
+    /// The flake lnix installs itself from, unless `--no-lnix`.
+    pub lnix: Option<String>,
     pub yes: bool,
     /// The settings of a new configuration (`crate::fresh`).
     pub fresh: FreshArgs,
@@ -228,6 +230,7 @@ pub fn init(args: InitArgs) -> anyhow::Result<()> {
                 channel: args.channel,
                 rev: args.rev,
                 nixpkgs: args.target.nixpkgs,
+                lnix: args.lnix,
                 yes: args.yes,
             },
         );
@@ -272,21 +275,41 @@ pub fn init(args: InitArgs) -> anyhow::Result<()> {
         ImportPatch::Patched(_) => say!("  configuration.nix   add {import} to imports"),
         ImportPatch::NoImports => say!("  configuration.nix   no imports list found; you add {import} yourself"),
     }
+    if let Some(url) = &args.lnix {
+        say!("  lnix                install itself into the system from {url}, so that");
+        say!("                      `lnix update` updates it (`--no-lnix`: not)");
+    }
     if !confirm(args.yes)? {
         return Ok(());
     }
 
     // Everything that can fail slowly happens before any file is written.
-    let lock = if system.is_flake() || lock_exists {
+    let mut lock = if system.is_flake() || lock_exists {
         None
     } else {
         Some(Lock::new(pin_nixpkgs(args.target.nixpkgs.as_deref(), args.rev, args.channel)?))
     };
+    let text = match (&directive, config_exists) {
+        (Some(text), _) => text.clone(),
+        (None, true) => system::read(&system.config_path())?,
+        (None, false) => system::initial_config(user.as_deref()),
+    };
+    let mut config = Config::parse(&text)?;
+    let lnix = match &args.lnix {
+        Some(url) => lnix_itself(&config, url),
+        None => None,
+    };
+    if let Some(lnix) = &lnix {
+        let mut with_lnix = match lock.take() {
+            Some(lock) => lock,
+            None => system.read_lock()?.unwrap_or_else(Lock::empty),
+        };
+        crate::flakes::add_self(&mut config, &mut with_lnix, lnix)?;
+        lock = Some(with_lnix);
+    }
 
-    if !config_exists {
-        system::write_atomic(&system.config_path(), &system::initial_config(user.as_deref()))?;
-    } else if let Some(text) = &directive {
-        system::write_atomic(&system.config_path(), text)?;
+    if !config_exists || directive.is_some() || lnix.is_some() {
+        system::write_atomic(&system.config_path(), &config.to_string())?;
     }
     system.write_bundle()?;
     if let Some(lock) = &lock {
@@ -302,11 +325,30 @@ pub fn init(args: InitArgs) -> anyhow::Result<()> {
         say!("  - add `imports = [ {import} ];` to {}", configuration.display());
     }
     if system.is_flake() {
-        say!("  - `git add lightnix.toml lightnix` (flakes only see tracked files)");
+        let lock = if lock.is_some() { " lnix.lock" } else { "" };
+        say!("  - `git add lightnix.toml lightnix{lock}` (flakes only see tracked files)");
     }
-    say!("  - `sudo lnix rebuild` to build the system with LightNix");
+    if lnix.is_some() {
+        say!("  - `sudo lnix rebuild` to build the system with LightNix, and lnix with it (from source)");
+    } else {
+        say!("  - `sudo lnix rebuild` to build the system with LightNix");
+    }
     say!("  - `sudo lnix install <package>` to install packages");
     Ok(())
+}
+
+/// lnix itself to install into a configuration from the flake `url`
+/// (`lnix init`), locked; `None`, and why, when it cannot be: then `lnix init`
+/// goes on without it.
+pub(crate) fn lnix_itself(config: &Config, url: &str) -> Option<crate::flakes::SelfInstall> {
+    match crate::flakes::self_install(config, url) {
+        Ok(lnix) => lnix,
+        Err(error) => {
+            say!("lnix is not installed into the system: {error:#}");
+            say!("(`sudo lnix install {url}` installs it later)");
+            None
+        }
+    }
 }
 
 /// `lnix init --project`: a development shell in the working directory.

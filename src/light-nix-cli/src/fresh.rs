@@ -28,6 +28,8 @@ pub struct Settings {
     pub channel: Option<String>,
     pub rev: Option<String>,
     pub nixpkgs: Option<PathBuf>,
+    /// The flake lnix installs itself from.
+    pub lnix: Option<String>,
     pub yes: bool,
 }
 
@@ -80,6 +82,9 @@ pub fn init(system: &System, settings: Settings) -> anyhow::Result<()> {
     }
     say!("  lnix.lock                    pin nixpkgs (downloads it once)");
     say!("  lightnix/                    the LightNix library");
+    if let Some(url) = &settings.lnix {
+        say!("  lnix                         installed into the system from {url}");
+    }
     if !manage::confirm_change(settings.yes)? {
         return Ok(());
     }
@@ -123,6 +128,11 @@ pub fn init(system: &System, settings: Settings) -> anyhow::Result<()> {
         config.set(&["users", "users", user, "extraGroups"], Value::Array(groups))?;
         config.set(&[LIGHTNIX, "primaryUser"], user.as_str().into())?;
     }
+    let mut lock = Lock::new(pin);
+    let lnix = settings.lnix.as_deref().and_then(|url| manage::lnix_itself(&config, url));
+    if let Some(lnix) = &lnix {
+        crate::flakes::add_self(&mut config, &mut lock, lnix)?;
+    }
 
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     if let Some(text) = &hardware_config {
@@ -130,7 +140,7 @@ pub fn init(system: &System, settings: Settings) -> anyhow::Result<()> {
     }
     system::write_atomic(&system.configuration_path(), CONFIGURATION_NIX)?;
     system::write_atomic(&system.config_path(), &config.to_string())?;
-    system::write_atomic(&system.lock_path(), &Lock::new(pin).to_toml())?;
+    system::write_atomic(&system.lock_path(), &lock.to_toml())?;
     system.write_bundle()?;
     manage::write_schema(system);
 

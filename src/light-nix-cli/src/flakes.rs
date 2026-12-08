@@ -324,3 +324,46 @@ pub fn removal(config: &Config, arg: &str) -> anyhow::Result<Option<(Vec<String>
     // An input of modules only (`lnix migrate` moves them so) goes too.
     Ok((!entries.is_empty() || !input.modules.is_empty()).then_some((entries, input.name)))
 }
+
+/// Where lnix installs itself from by default (`lnix init`).
+pub(crate) const LNIX_FLAKE: &str = "github:LightNixOrg/LightNix";
+
+/// lnix itself, to install into a NixOS configuration as the flake it comes
+/// from (`lightnix#`), so that it is part of the system: `sudo lnix` finds
+/// it, `lnix update` updates it and `lnix rollback` takes it back.
+pub(crate) struct SelfInstall {
+    pub name: String,
+    pub url: String,
+    pub pin: light_nix_core::lock::InputPin,
+}
+
+/// What [`add_self`] adds for lnix from the flake `url`, locked; `None` when
+/// `config` has that flake already.
+pub(crate) fn self_install(config: &Config, url: &str) -> anyhow::Result<Option<SelfInstall>> {
+    let cwd = std::env::current_dir()?;
+    let Some(reference) = flakeref::parse(url, &cwd) else {
+        bail!("`{url}` is not a flake reference");
+    };
+    let inputs = config.inputs()?;
+    if inputs.iter().any(|i| i.url == reference.url) {
+        return Ok(None);
+    }
+    if let Some(other) = inputs.iter().find(|i| i.name == reference.name) {
+        bail!("lightnix.inputs has `{}` already, for {}", other.name, other.url);
+    }
+    say!("Locking lnix's flake ({})...", reference.url);
+    let locked = light_nix::inputs::lock(&reference.url, false)?;
+    Ok(Some(SelfInstall {
+        name: reference.name,
+        url: reference.url,
+        pin: locked.pin,
+    }))
+}
+
+/// Adds lnix to `config` and `lock`.
+pub(crate) fn add_self(config: &mut Config, lock: &mut Lock, lnix: &SelfInstall) -> anyhow::Result<()> {
+    config.set(&[LIGHTNIX, "inputs", lnix.name.as_str(), "url"], lnix.url.as_str().into())?;
+    config.add_package(&format!("{}#", lnix.name))?;
+    lock.inputs.insert(lnix.name.clone(), lnix.pin.clone());
+    Ok(())
+}
