@@ -5,5 +5,20 @@ boot.isContainer = true
 environment.variables.LIGHTNIX_OWN = "mine"
 
 [lightnix]
-packages = ["rustc", "vscode"]
+packages = [
+  "rustc",
+  "vscode",
+  "fcitx5-mozc",
+  "nodejs_22",
+  "virtualbox",
+  "openrgb",
+  "sunshine",
+  "coolercontrol.coolercontrol-gui",
+  "obs-studio",
+  "appimage-run",
+]
 allowUnfree = ["vscode"]
+primaryUser = "alice"
+
+[users.users.alice]
+isNormalUser = true

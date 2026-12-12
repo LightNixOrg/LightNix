@@ -186,6 +186,44 @@ check "steam recipe enables programs.steam" b.programs.steam.enable
 ++ check "vscode is a plain package, its extensions writable" (
   !defaults.programs.vscode.enable && has "vscode" defaults.environment.systemPackages
 )
+++ check "vscode runs the programs its extensions download, natively on Wayland" (
+  defaults.programs.nix-ld.enable && defaults.environment.sessionVariables.NIXOS_OZONE_WL == "1"
+)
+++ check "input methods set NIXOS_OZONE_WL" (desktop.environment.sessionVariables.NIXOS_OZONE_WL == "1")
+++ check "nodejs: npm global commands in ~/.local/bin" (
+  defaults.programs.npm.enable
+  && defaults.programs.npm.package == basic.pkgs.nodejs_22
+  && lib.hasInfix "prefix = \${HOME}/.local" defaults.programs.npm.npmrc
+  && defaults.environment.localBinInPath
+)
+++ check "virtualbox: kernel modules and vboxusers" (
+  defaults.virtualisation.virtualbox.host.enable && lib.elem "vboxusers" defaults.users.users.alice.extraGroups
+)
+++ check "openrgb, sunshine and coolercontrol run their services" (
+  defaults.services.hardware.openrgb.enable
+  && defaults.services.sunshine.enable
+  && defaults.services.sunshine.capSysAdmin
+  && defaults.services.sunshine.openFirewall
+  && defaults.programs.coolercontrol.enable
+)
+++ check "obs-studio has its virtual camera" (
+  defaults.programs.obs-studio.enable && defaults.programs.obs-studio.enableVirtualCamera
+)
+++ check "AppImages run directly" (defaults.programs.appimage.enable && defaults.programs.appimage.binfmt)
+++ check "these recipes install each package once" (
+  lib.all (n: lib.count (p: lib.getName p == n) defaults.environment.systemPackages <= 1) [
+    "vscode"
+    "nodejs"
+    "virtualbox"
+    "openrgb"
+    "sunshine"
+    "appimage-run"
+  ]
+)
+++ check "no lightnix warnings with these recipes" (lightnixWarnings defaults == [ ])
+++ check "a system with these recipes builds" (
+  (builtins.tryEval defaults.system.build.toplevel.drvPath).success
+)
 ++ check "check: unknown options" (
   found "unknown" [
     "networking"

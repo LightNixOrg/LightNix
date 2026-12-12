@@ -72,6 +72,7 @@ pub fn init(system: &System, settings: Settings) -> anyhow::Result<()> {
     say!("      networking.hostName = {hostname:?}, with NetworkManager");
     say!("      time.timeZone = {timezone:?}");
     say!("      i18n.defaultLocale = {locale:?}, console.keyMap = {keymap:?}");
+    say!("      programs downloaded for other Linux systems run (nix-ld), and AppImages too");
     match &boot {
         Boot::Efi => say!("      boot loader: systemd-boot (UEFI)"),
         Boot::Bios(Some(disk)) => say!("      boot loader: GRUB on {disk} (BIOS)"),
@@ -110,6 +111,12 @@ pub fn init(system: &System, settings: Settings) -> anyhow::Result<()> {
     set(&mut config, "time.timeZone", timezone.as_str().into())?;
     set(&mut config, "i18n.defaultLocale", locale.as_str().into())?;
     set(&mut config, "console.keyMap", keymap.as_str().into())?;
+    // What beginners download (prebuilt programs, AppImages, those that
+    // VSCode extensions or pip fetch) runs instead of failing with "Could not
+    // start dynamically linked executable".
+    set(&mut config, "programs.nix-ld.enable", true.into())?;
+    set(&mut config, "programs.appimage.enable", true.into())?;
+    set(&mut config, "programs.appimage.binfmt", true.into())?;
     match &boot {
         Boot::Efi => {
             set(&mut config, "boot.loader.systemd-boot.enable", true.into())?;

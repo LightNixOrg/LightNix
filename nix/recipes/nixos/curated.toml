@@ -97,6 +97,9 @@ match = ["fcitx5", "qt6Packages.fcitx5-with-addons"]
 install = false
 set.i18n.inputMethod.enable = true
 set.i18n.inputMethod.type = "fcitx5"
+# Electron apps (VSCode, ...) run on Wayland natively, where input methods
+# work in them; nothing changes in an X11 session.
+set.environment.sessionVariables.NIXOS_OZONE_WL = "1"
 
 [fcitx5-addon]
 description = "An addon (engine) of the fcitx5 input method framework, which is set up for it"
@@ -104,6 +107,9 @@ matchRegex = ["fcitx5-.+", "(qt6Packages|kdePackages|libsForQt5)\\.fcitx5-.+"]
 install = false
 set.i18n.inputMethod.enable = true
 set.i18n.inputMethod.type = "fcitx5"
+# Electron apps (VSCode, ...) run on Wayland natively, where input methods
+# work in them; nothing changes in an X11 session.
+set.environment.sessionVariables.NIXOS_OZONE_WL = "1"
 set.i18n.inputMethod.fcitx5.addons = ["${package}"]
 
 [ibus-engine]
@@ -113,6 +119,9 @@ install = false
 set.i18n.inputMethod.enable = true
 set.i18n.inputMethod.type = "ibus"
 set.i18n.inputMethod.ibus.engines = ["${package}"]
+# Electron apps (VSCode, ...) run on Wayland natively, where input methods
+# work in them; nothing changes in an X11 session.
+set.environment.sessionVariables.NIXOS_OZONE_WL = "1"
 
 # Sound.
 
@@ -251,10 +260,14 @@ set.programs.kdeconnect.enable = true
 
 # programs.vscode wraps VSCode with an extensions directory in the store, so
 # extensions installed from its UI fail (ENOENT on mkdir). A plain package
-# keeps them in ~/.vscode/extensions.
+# keeps them in ~/.vscode/extensions. Extensions that download programs of
+# their own (rust-analyzer, clangd, Remote-SSH, ...) need nix-ld to run them,
+# and Wayland needs NIXOS_OZONE_WL for input methods in VSCode.
 [vscode]
-description = "VSCode; extensions installed from its UI go to ~/.vscode/extensions"
-match = ["vscode"]
+description = "VSCode; extensions installed from its UI go to ~/.vscode/extensions, programs they download run (nix-ld), and it runs on Wayland natively"
+match = ["vscode", "vscode-fhs", "vscodium", "vscodium-fhs"]
+set.programs.nix-ld.enable = true
+set.environment.sessionVariables.NIXOS_OZONE_WL = "1"
 
 # rustc of nixpkgs has no rust-src in its sysroot, so rust-analyzer cannot
 # load the standard library.
@@ -262,3 +275,63 @@ match = ["vscode"]
 description = "rustc, with RUST_SRC_PATH set so that rust-analyzer finds the standard library"
 match = ["rustc"]
 set.environment.variables.RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}"
+
+# programs.npm (the generated recipe) sets prefix = ~/.npm, whose bin is not
+# in PATH: commands of `npm install -g` were not found.
+[nodejs]
+description = "Node.js with npm; commands of `npm install -g` go to ~/.local/bin, which is in PATH"
+match = ["nodejs", "nodejs_22", "nodejs_24", "nodejs_latest"]
+install = false
+set.programs.npm.enable = true
+set.programs.npm.package = "${package}"
+set.programs.npm.npmrc = "prefix = ${HOME}/.local"
+set.environment.localBinInPath = true
+
+# Desktop programs that need a kernel module, a service or privileges: as
+# plain packages they start but do not work.
+
+[virtualbox]
+description = "VirtualBox with its kernel modules; the primary user may run virtual machines (the modules are built for the kernel, which can fail on the newest one)"
+match = ["virtualbox"]
+install = false
+set.virtualisation.virtualbox.host.enable = true
+set.virtualisation.virtualbox.host.package = "${package}"
+set.users.users."${user}".extraGroups = ["vboxusers"]
+
+[openrgb]
+description = "OpenRGB with its server, udev rules and i2c access, so that it finds the devices"
+match = ["openrgb", "openrgb-with-all-plugins"]
+install = false
+set.services.hardware.openrgb.enable = true
+set.services.hardware.openrgb.package = "${package}"
+
+[sunshine]
+description = "Sunshine game streaming, with screen capture (CAP_SYS_ADMIN) and the firewall open for Moonlight"
+match = ["sunshine"]
+install = false
+set.services.sunshine.enable = true
+set.services.sunshine.package = "${package}"
+set.services.sunshine.capSysAdmin = true
+set.services.sunshine.openFirewall = true
+
+[coolercontrol]
+description = "CoolerControl with its daemon, which controls the fans"
+match = ["coolercontrol.coolercontrol-gui", "coolercontrol.coolercontrold"]
+install = false
+set.programs.coolercontrol.enable = true
+
+[obs-studio]
+description = "OBS Studio, with the v4l2loopback kernel module for its virtual camera"
+match = ["obs-studio"]
+install = false
+set.programs.obs-studio.enable = true
+set.programs.obs-studio.package = "${package}"
+set.programs.obs-studio.enableVirtualCamera = true
+
+[appimage-run]
+description = "appimage-run, registered with binfmt so that AppImages run directly (./App.AppImage)"
+match = ["appimage-run"]
+install = false
+set.programs.appimage.enable = true
+set.programs.appimage.binfmt = true
+set.programs.appimage.package = "${package}"
