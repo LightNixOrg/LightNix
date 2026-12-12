@@ -15,8 +15,10 @@
 //! or a project with a development shell
 //!
 //!   lightnix.toml       packages and environment of the shell
-//!   lnix.lock           pinned nixpkgs (not with flakes)
+//!   flake.nix           devShells for `nix develop`; calls ./.lightnix
+//!   flake.lock          pinned nixpkgs
 //!   shell.nix           for nix-shell and direnv; calls ./.lightnix
+//!   lnix.lock           packages at versions (and nixpkgs without a flake)
 //!   .lightnix/          the Nix library, rewritten by lnix
 //!
 //! With a flake.nix, nixpkgs is the `nixpkgs` input locked in flake.lock,
@@ -374,8 +376,12 @@ impl System {
         self.dir.join("shell.nix")
     }
 
+    pub fn flake_path(&self) -> PathBuf {
+        self.dir.join("flake.nix")
+    }
+
     pub fn is_flake(&self) -> bool {
-        self.dir.join("flake.nix").is_file()
+        self.flake_path().is_file()
     }
 
     pub fn flake_lock_path(&self) -> PathBuf {
@@ -1137,23 +1143,53 @@ in
     }
 
     /// The command that enters the project's development shell, running
-    /// `command` (a shell command line) in it if given.
-    pub fn shell(&self, pure: bool, command: Option<&str>) -> Result<Command, SystemError> {
+    /// `command` (a program and its arguments) in it if given: `nix develop`
+    /// when the project's flake has a default devShell, so that it is the
+    /// shell `nix develop` gives, otherwise nix-shell with lightnix.toml's.
+    pub fn develop(&self, ignore_environment: bool, command: &[String]) -> Result<Command, SystemError> {
         if self.scope != Scope::Project {
             return Err(SystemError::NotAProject(self.dir.clone()));
         }
         self.ensure_initialized()?;
+        if self.is_flake() && self.has_dev_shell() {
+            let mut develop = Command::new("nix");
+            develop
+                .args(["--extra-experimental-features", "nix-command flakes", "develop"])
+                .arg(absolute(&self.dir));
+            if let Some(nixpkgs) = &self.nixpkgs_override {
+                develop.arg("--override-input").arg("nixpkgs").arg(absolute(nixpkgs));
+            }
+            if ignore_environment {
+                develop.arg("--ignore-environment");
+            }
+            if !command.is_empty() {
+                develop.arg("--command").args(command);
+            }
+            return Ok(develop);
+        }
         let nixpkgs = self.nixpkgs()?;
         let mut shell = Command::new("nix-shell");
         shell.args(self.input_args(false));
         shell.arg("--expr").arg(self.shell_expr(nixpkgs.as_deref()));
-        if pure {
+        if ignore_environment {
             shell.arg("--pure");
         }
-        if let Some(command) = command {
-            shell.args(["--run", command]);
+        if !command.is_empty() {
+            shell.args(["--run", &shell_line(command)]);
         }
         Ok(shell)
+    }
+
+    /// Whether the project's flake has `devShells.<this system>.default`.
+    fn has_dev_shell(&self) -> bool {
+        Command::new("nix")
+            .args(["--extra-experimental-features", "nix-command flakes", "eval", "--json"])
+            .arg(format!("{}#devShells", absolute(&self.dir).display()))
+            .arg("--apply")
+            .arg(format!("shells: (shells.{} or {{ }}) ? default", nix_string(&nix_system())))
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"true")
     }
 
     fn explain(&self, log: &Log, problems: &[Problem], text: &str) -> Report {
@@ -1500,14 +1536,36 @@ pub fn write_atomic(path: &Path, contents: &str) -> Result<(), SystemError> {
     })
 }
 
+/// A command line for `sh` that runs `words` as they are.
+fn shell_line(words: &[String]) -> String {
+    let quote = |word: &String| {
+        if !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=:+@,%".contains(c)) {
+            word.clone()
+        } else {
+            format!("'{}'", word.replace('\'', "'\\''"))
+        }
+    };
+    words.iter().map(quote).collect::<Vec<_>>().join(" ")
+}
+
+/// The Nix system lnix runs on, e.g. `x86_64-linux`.
+pub fn nix_system() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        os => os,
+    };
+    format!("{}-{os}", std::env::consts::ARCH)
+}
+
 /// The initial `lightnix.toml` of a project.
 pub fn initial_project_config() -> String {
     format!(
         "\
 #:schema {schema}
-# The development shell of this project, entered with `lnix shell`,
-# `nix-shell` or direnv (`use nix` in .envrc). `lnix install`, `lnix remove`
-# and `lnix set` edit this file and keep your comments.
+# The development shell of this project, entered with `nix develop` or
+# `lnix develop` (`nix-shell`, and direnv: `use flake` or `use nix` in
+# .envrc). `lnix install`, `lnix remove` and `lnix set` edit this file and
+# keep your comments.
 
 # Bash commands run when entering the shell.
 # shellHook = \"echo Welcome\"

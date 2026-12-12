@@ -131,6 +131,16 @@ Changing /etc/nixos and switching need root (`sudo lnix ...`). Commands that
 only read (`search`, `info`, `list`, `get`, `option search`, `history`,
 `rebuild check`, `gc --dry-run`) do not.
 
+## Projects
+
+In a project, lightnix.toml is a development shell (`lightnix.packages`,
+`env`, `shellHook`) and `.lightnix/` the library. `lnix init --project`
+writes a flake.nix whose `devShells.<system>.default` is that shell, so
+`nix develop` (and direnv's `use flake`) enter it; `lnix develop` does the
+same after checking lightnix.toml and pinning packages at versions. shell.nix
+gives the same shell to nix-shell. In a git repository a flake sees only
+tracked files: lnix adds the files it creates with `git add -N`.
+
 ## Finding things out
 
 | Question | Command |

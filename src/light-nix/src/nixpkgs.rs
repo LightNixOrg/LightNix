@@ -74,6 +74,24 @@ pub fn pin(rev: &str, channel: Option<String>) -> Result<Pin, NixError> {
     Ok(Pin::github(rev, &sha256, channel))
 }
 
+/// Locks the `nixpkgs` input of the flake in `dir` at the revision `rev`
+/// (downloading it), writing flake.lock: its url names the branch to follow
+/// later, and this the revision to start from.
+pub fn lock_flake(dir: &Path, rev: &str) -> Result<(), NixError> {
+    let mut command = Command::new("nix");
+    command
+        .args(["--extra-experimental-features", "nix-command flakes", "flake", "lock"])
+        .arg("--override-input")
+        .arg("nixpkgs")
+        .arg(format!("github:NixOS/nixpkgs/{rev}"))
+        .arg(std::path::absolute(dir)?);
+    let output = command.output().map_err(NixError::spawn(&command))?;
+    if !output.status.success() {
+        return Err(NixError::Eval(last_error_line(&output.stderr)));
+    }
+    Ok(())
+}
+
 /// The latest revision of home-manager's `branch`, pinned. Fetching it
 /// leaves it in the store.
 pub fn pin_home_manager(nix: &Nix, branch: &str) -> Result<Pin, NixError> {

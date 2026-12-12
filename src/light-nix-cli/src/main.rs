@@ -70,6 +70,10 @@ enum Command {
         /// Do not install lnix itself into the system
         #[arg(long, conflicts_with = "lnix_from")]
         no_lnix: bool,
+        /// With --project: do not write a flake.nix for `nix develop` (the
+        /// shell is still there for nix-shell and `lnix develop`)
+        #[arg(long, requires = "project")]
+        no_flake: bool,
         /// Do not ask for confirmation
         #[arg(short, long)]
         yes: bool,
@@ -272,16 +276,22 @@ enum Command {
         #[arg(short, long)]
         yes: bool,
     },
-    /// Enter the development shell of the project, or run a command in it:
-    /// `lnix shell -- cargo build`
-    Shell {
-        /// Only the packages and variables of the shell, not those of your
-        /// environment
-        #[arg(long)]
-        pure: bool,
-        /// A command to run in the shell instead of an interactive one
-        #[arg(last = true)]
+    /// Enter the development shell of the project, as `nix develop` does
+    /// (it is `nix develop` when the project's flake has the shell), after
+    /// checking lightnix.toml and pinning its packages:
+    /// `lnix develop -c cargo build`
+    #[command(alias = "shell")]
+    Develop {
+        /// Clear the environment, as `nix develop -i` and `nix-shell --pure` do
+        #[arg(short, long, visible_alias = "pure")]
+        ignore_environment: bool,
+        /// Run this command with its arguments in the shell instead of an
+        /// interactive one: everything after it belongs to it
+        #[arg(short = 'c', long, num_args = 1.., allow_hyphen_values = true, value_name = "COMMAND")]
         command: Vec<String>,
+        /// A command to run, as after `-c`: `lnix develop -- cargo build`
+        #[arg(last = true, hide = true)]
+        rest: Vec<String>,
         #[command(flatten)]
         target: manage::Target,
     },
@@ -504,6 +514,7 @@ fn run(command: Command) -> anyhow::Result<()> {
             primary_user,
             lnix_from,
             no_lnix,
+            no_flake,
             yes,
             fresh,
         } => manage::init(manage::InitArgs {
@@ -513,6 +524,7 @@ fn run(command: Command) -> anyhow::Result<()> {
             rev,
             primary_user,
             lnix: (!no_lnix).then(|| lnix_from.unwrap_or_else(|| flakes::LNIX_FLAKE.to_owned())),
+            flake: !no_flake,
             yes,
             fresh,
         }),
@@ -594,7 +606,15 @@ fn run(command: Command) -> anyhow::Result<()> {
             rebuild,
             yes,
         } => history::rollback(target, id, rebuild, yes),
-        Command::Shell { pure, command, target } => manage::shell(target, pure, command),
+        Command::Develop {
+            ignore_environment,
+            mut command,
+            rest,
+            target,
+        } => {
+            command.extend(rest);
+            manage::develop(target, ignore_environment, command)
+        }
         Command::Search {
             terms,
             limit,

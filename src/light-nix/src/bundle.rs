@@ -170,7 +170,7 @@ pub const PROJECT_FILES: &[(&str, &str)] = files! {
 /// Written by `lnix init --project` unless the project has a shell.nix.
 pub const SHELL_NIX: &str = "\
 # Written by `lnix init --project`: the development shell of lightnix.toml,
-# for nix-shell and direnv (`use nix`). `lnix shell` enters it too.
+# for nix-shell and direnv (`use nix`). `lnix develop` enters it too.
 {
   nixpkgs ? null,
   # An imported nixpkgs, e.g. `devShells.<system>.default = import ./shell.nix { inherit pkgs; };`
@@ -182,6 +182,36 @@ import ./.lightnix {
   inherit nixpkgs pkgs;
 }
 ";
+
+/// The flake.nix `lnix init --project` writes unless the project has one,
+/// following the nixpkgs branch `channel`.
+pub fn project_flake(channel: &str) -> String {
+    format!(
+        r#"# Written by `lnix init --project`: the development shell of lightnix.toml
+# for `nix develop` and direnv (`use flake`); `lnix develop` enters it too.
+# nixpkgs is locked in flake.lock, which `lnix update` moves. The rest of
+# this file is yours: add outputs as you like.
+{{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/{channel}";
+
+  outputs =
+    {{ nixpkgs, ... }}:
+    let
+      forAllSystems = nixpkgs.lib.genAttrs nixpkgs.lib.systems.flakeExposed;
+    in
+    {{
+      devShells = forAllSystems (system: {{
+        default = import ./.lightnix {{
+          toml = ./lightnix.toml;
+          lock = if builtins.pathExists ./lnix.lock then ./lnix.lock else null;
+          pkgs = nixpkgs.legacyPackages.${{system}};
+        }};
+      }});
+    }};
+}}
+"#
+    )
+}
 
 /// Written by `lnix init --user` unless there is a home.nix, which then gets
 /// `./lightnix` added to its imports.
