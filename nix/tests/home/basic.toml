@@ -4,7 +4,7 @@ homeDirectory = "/home/alice"
 stateVersion = "25.05"
 
 [lightnix]
-packages = ["hello", "ripgrep", "git", "vscode"]
+packages = ["hello", "ripgrep", "git", "vscode", "rustc"]
 allowUnfree = ["vscode"]
 
 [lightnix.recipes.git-for-user]

@@ -248,3 +248,17 @@ description = "KDE Connect, with the firewall open for it"
 match = ["kdePackages.kdeconnect-kde"]
 install = false
 set.programs.kdeconnect.enable = true
+
+# programs.vscode wraps VSCode with an extensions directory in the store, so
+# extensions installed from its UI fail (ENOENT on mkdir). A plain package
+# keeps them in ~/.vscode/extensions.
+[vscode]
+description = "VSCode; extensions installed from its UI go to ~/.vscode/extensions"
+match = ["vscode"]
+
+# rustc of nixpkgs has no rust-src in its sysroot, so rust-analyzer cannot
+# load the standard library.
+[rustc]
+description = "rustc, with RUST_SRC_PATH set so that rust-analyzer finds the standard library"
+match = ["rustc"]
+set.environment.variables.RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}"

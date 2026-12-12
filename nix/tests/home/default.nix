@@ -45,6 +45,10 @@ check "packages without a recipe go to home.packages" (
 ++ check "recipes set options" b.programs.git.enable
 ++ check "\${user} is home.username" (b.home.sessionVariables.GIT_OWNER == "alice")
 ++ check "settings of the file apply" (b.home.sessionVariables.EDITOR == "vim")
+++ check "rustc recipe sets RUST_SRC_PATH" (
+  b.home.sessionVariables.RUST_SRC_PATH == "${basic.pkgs.rustPlatform.rustLibSrc}"
+  && has "rustc" b.home.packages
+)
 ++ check "allowed unfree packages evaluate" (
   vscode != null && (builtins.tryEval vscode.drvPath).success
 )

@@ -5,3 +5,10 @@
 # programs (~/.bashrc, ~/.config/git/config, ...), and activation fails when
 # such a file exists already. Recipes here therefore only suggest them, unless
 # a module is known to leave the user's files alone.
+
+# rustc of nixpkgs has no rust-src in its sysroot, so rust-analyzer cannot
+# load the standard library.
+[rustc]
+description = "rustc, with RUST_SRC_PATH set so that rust-analyzer finds the standard library"
+match = ["rustc"]
+set.home.sessionVariables.RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}"

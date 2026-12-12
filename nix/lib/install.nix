@@ -142,8 +142,11 @@ let
     ) targets;
 
   # Recipe values are defaults, so the user's own settings win. Values that
-  # merge (lists, attribute sets) keep normal priority: a default would be
-  # discarded entirely as soon as the user defines the option too.
+  # merge (lists, submodules) keep normal priority: a default would be
+  # discarded entirely as soon as the user defines the option too. An
+  # attribute set of attrsOf merges by name, so the default goes on each of
+  # its values instead: the user's RUST_SRC_PATH replaces the recipe's, and
+  # their FOO leaves the recipe's other variables in place.
   mergeable =
     type:
     lib.elem type.name [
@@ -154,7 +157,25 @@ let
       "attrs"
     ]
     || (type.name == "nullOr" && mergeable type.nestedTypes.elemType);
-  priority = option: value: if mergeable option.type then value else lib.mkDefault value;
+  plainAttrs = v: builtins.isAttrs v && !lib.isDerivation v && !(v ? _type);
+  asDefault =
+    type: value:
+    let
+      nested = type.nestedTypes or { };
+    in
+    if lib.elem type.name [ "attrsOf" "lazyAttrsOf" ] && plainAttrs value then
+      lib.mapAttrs (_: asDefault nested.elemType) value
+    else if type.name == "nullOr" && value != null then
+      asDefault nested.elemType value
+    else if type.name == "either" then
+      asDefault (decode.pickBranch nested.left nested.right value) value
+    else if type.name == "coercedTo" then
+      asDefault (decode.pickBranch nested.finalType nested.coercedType value) value
+    else if mergeable type then
+      value
+    else
+      lib.mkDefault value;
+  priority = option: asDefault option.type;
 
   substitute =
     package:

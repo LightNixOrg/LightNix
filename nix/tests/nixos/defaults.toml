@@ -1,0 +1,9 @@
+system.stateVersion = "26.05"
+boot.isContainer = true
+
+# Another variable of the user's leaves those of recipes in place.
+environment.variables.LIGHTNIX_OWN = "mine"
+
+[lightnix]
+packages = ["rustc", "vscode"]
+allowUnfree = ["vscode"]

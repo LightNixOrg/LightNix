@@ -96,6 +96,7 @@ let
     kind: path:
     lib.any (p: p.kind == kind && p.path == path) problems;
   override = eval ./override.toml;
+  defaults = (eval ./defaults.toml).config;
 
   names = map lib.getName;
   has = name: packages: lib.elem name (names packages);
@@ -168,6 +169,23 @@ check "steam recipe enables programs.steam" b.programs.steam.enable
 ++ check "user recipes apply" (o.environment.variables.LIGHTNIX_GREETING == "hello")
 ++ check "user recipes keep plain installation by default" (has "hello" o.environment.systemPackages)
 ++ check "allowUnfree = true" o.nixpkgs.config.allowUnfree
+++ check "a value of attrsOf set by the user wins over the recipe's" (
+  o.environment.variables.RUST_SRC_PATH == "/custom/src"
+)
+++ check "a list in attrsOf merges with the recipe's" (
+  lib.all (d: lib.elem d (lib.splitString ":" o.environment.variables.LIGHTNIX_DIRS)) [
+    "/user"
+    "/recipe"
+  ]
+)
+++ check "rustc recipe sets RUST_SRC_PATH, other variables stay" (
+  defaults.environment.variables.RUST_SRC_PATH == "${basic.pkgs.rustPlatform.rustLibSrc}"
+  && defaults.environment.variables.LIGHTNIX_OWN == "mine"
+  && has "rustc" defaults.environment.systemPackages
+)
+++ check "vscode is a plain package, its extensions writable" (
+  !defaults.programs.vscode.enable && has "vscode" defaults.environment.systemPackages
+)
 ++ check "check: unknown options" (
   found "unknown" [
     "networking"

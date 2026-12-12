@@ -3,11 +3,16 @@ boot.isContainer = true
 
 # Explicit settings win over recipe defaults.
 programs.steam.enable = false
+# A variable of attrsOf replaces the recipe's (rustc's RUST_SRC_PATH)...
+environment.variables.RUST_SRC_PATH = "/custom/src"
+# ...while a list merges with it.
+environment.variables.LIGHTNIX_DIRS = ["/user"]
 
 [lightnix]
-packages = ["steam", "hello", { name = "zsh", recipe = "plain" }]
+packages = ["steam", "hello", "rustc", { name = "zsh", recipe = "plain" }]
 allowUnfree = true
 
 [lightnix.recipes.greeting]
 match = ["hello"]
 set.environment.variables.LIGHTNIX_GREETING = "${package}"
+set.environment.variables.LIGHTNIX_DIRS = ["/recipe"]
